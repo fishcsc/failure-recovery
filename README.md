@@ -1,5 +1,7 @@
 # 四卡 A6000 故障恢复实验
 
+**本分支是新版。** 两版分别在 [`current`](https://github.com/fishcsc/failure-recovery/tree/current) 和 [`legacy`](https://github.com/fishcsc/failure-recovery/tree/legacy)，`main` 保持新版。区别、历史来源和同时部署方式见 [两版说明](docs/VERSIONS.md)。
+
 本仓库是 2026-11-27 的独立实验代码，支持 **overview、实验 1（调度）、实验 2（备份）**，以及 SQuALITY、ToolAgent 两个输入。目标机已安装 `failure_recovery_qwen3_32b_a100_20261103` 迁移包时，可以复用其 Python 环境、vLLM 源码和数据。**不要覆盖旧包，也不要重新安装整个 CUDA/vLLM 环境。**
 
 更新前的仓库代码保存在 [`archive/pre-a6000-update-20261127`](https://github.com/fishcsc/failure-recovery/tree/archive/pre-a6000-update-20261127)。

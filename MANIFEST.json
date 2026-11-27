@@ -1,7 +1,7 @@
 {
   "version": "a6000-current-20261127",
-  "prior_repository_commit": "dbbdd46ed2f8f0436343abf6ed69346042acb699",
-  "legacy_package": "failure_recovery_qwen3_32b_a100_20261103",
+  "branch": "current",
+  "prior_repository_commit": "a3aa9b36c47b2314bbaf4c0c170d766a4c4889a0",
   "target": {
     "host": "amax407",
     "model": "/data2/scchen/tp_error/models/Qwen3-8B",
@@ -14,8 +14,8 @@
       "sha256": "6f1119dd09452530546b2ac55f03851c249b5770d19ac84e48118955286d0e94"
     },
     "README.md": {
-      "bytes": 8922,
-      "sha256": "0fa95023635fb329768e187805ee87c2d7e33e2ddf51ff38ca216c8804875b92"
+      "bytes": 9213,
+      "sha256": "0dd385c00e7d76d84038e80f31a5ce600417e17d553384074bd9b67d9b356af3"
     },
     "VALIDATION.md": {
       "bytes": 2695,
@@ -32,6 +32,10 @@
     "docs/MIGRATION.md": {
       "bytes": 11267,
       "sha256": "c92806db2f1ea49566bce38a8154993f7339c6e7a6cf32eba70754079983c63d"
+    },
+    "docs/VERSIONS.md": {
+      "bytes": 3973,
+      "sha256": "e2bc1f05b4a8dff92c0238e244febdf8d07439c25894f980cb455df76c54e505"
     },
     "environment/lmcache-constraints.txt": {
       "bytes": 196,
