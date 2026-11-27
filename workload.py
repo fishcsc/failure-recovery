@@ -141,6 +141,10 @@ def load_trace(args, output):
                  if args.trace_format == 'trace' and rel_times[-1] > 0 else None)
     if args.arrival == 'trace' and base_rate is None:
         raise ValueError('Trace arrival mode requires a positive timestamp span')
+    if (shuffle_seed := getattr(args, 'trace_shuffle_seed', None)) is not None:
+        if args.arrival != 'constant':
+            raise ValueError('Shuffled request order requires constant arrival')
+        random.Random(shuffle_seed).shuffle(rows)
 
     schedules = {}
     for qps in args.qps:
@@ -197,6 +201,8 @@ def load_probe_traces(args, output):
             ('traceB', args.survivor_trace, list(range(1, args.instances)), 'TB')]:
         local = copy.copy(base)
         local.trace = trace
+        if prefix == 'TB':
+            local.trace_shuffle_seed = None
         rate = args.instance_qps[workers[0]] if hasattr(args, 'instance_qps') else args.logical_qps
         local.qps = [rate]
         # 同一背景流会被多个 worker 复制，不能因此把每实例 QPS 再除以实例数。

@@ -1,0 +1,113 @@
+{
+  "version": "a6000-current-20261127",
+  "prior_repository_commit": "dbbdd46ed2f8f0436343abf6ed69346042acb699",
+  "legacy_package": "failure_recovery_qwen3_32b_a100_20261103",
+  "target": {
+    "host": "amax407",
+    "model": "/data2/scchen/tp_error/models/Qwen3-8B",
+    "python": "/data2/scchen/envs/fault_vllm/bin/python",
+    "torch": "2.13.0+cu129"
+  },
+  "files": {
+    ".gitignore": {
+      "bytes": 268,
+      "sha256": "6f1119dd09452530546b2ac55f03851c249b5770d19ac84e48118955286d0e94"
+    },
+    "README.md": {
+      "bytes": 8922,
+      "sha256": "0fa95023635fb329768e187805ee87c2d7e33e2ddf51ff38ca216c8804875b92"
+    },
+    "VALIDATION.md": {
+      "bytes": 2695,
+      "sha256": "33161fd05c1a9e4c898f9beb6c3f7d02fd0000acda219a30498b21fc7f162dd8"
+    },
+    "config.env.example": {
+      "bytes": 465,
+      "sha256": "dcc8ad62b9b4b7559d1e02279d73edb4e004c3ebad8755380fea9568ddd050cc"
+    },
+    "data/manifest.json": {
+      "bytes": 592,
+      "sha256": "dcccf98c9b1d6a3069482d11cbfc1bd104160c857b10ba02e94727b0eaad02e2"
+    },
+    "docs/MIGRATION.md": {
+      "bytes": 11267,
+      "sha256": "c92806db2f1ea49566bce38a8154993f7339c6e7a6cf32eba70754079983c63d"
+    },
+    "environment/lmcache-constraints.txt": {
+      "bytes": 196,
+      "sha256": "aa5ee931d78d2e9bc99639aeee693f4ff5c0e5aacfa3f4adde657e980914868d"
+    },
+    "environment/source-versions.json": {
+      "bytes": 372,
+      "sha256": "49523fe0d4c92c59540058dc02c23721b5ecfc20b1e9b09abc397afc4b221f7d"
+    },
+    "environment/vllm-required.json": {
+      "bytes": 341,
+      "sha256": "c06f4d539989cab26790b7d8730fff2bb1ae272cd2c91acbafdcc32981aab518"
+    },
+    "experiments.py": {
+      "bytes": 31611,
+      "sha256": "2c185163521aedb07477b09180c5aa5dbac837f654e261c123fdd9540fd33699"
+    },
+    "failure_recovery/cpu_kv.py": {
+      "bytes": 131799,
+      "sha256": "fce314bd3c7d6df58d280e01e5c8bf3f7088a34f603f5c71fc237331e715d32d"
+    },
+    "failure_recovery/engine.py": {
+      "bytes": 87009,
+      "sha256": "577814b05c08b2a661ac24e4141512ba0ef9b730ca3f54377ec8755d58ca178f"
+    },
+    "failure_recovery/experiment.py": {
+      "bytes": 42989,
+      "sha256": "5f03cf9b22ff6cd17eb62f45e9992c5681bacb9a2ea8d93fe7340c5c840a792c"
+    },
+    "failure_recovery/main.py": {
+      "bytes": 24791,
+      "sha256": "673b9d41be98167e5108fc6db1c68ca5c0e7e9dd227758b31e9be71bc747076a"
+    },
+    "failure_recovery/report.py": {
+      "bytes": 74693,
+      "sha256": "d3dfce33a2a1ef47a3c475bd5d315e37a0e2beae3b771c5385a6719444bcd740"
+    },
+    "failure_recovery/scheduling.py": {
+      "bytes": 38297,
+      "sha256": "a399e5c4bb5c7774cb55170521023bbdd09342fbb734b6cb9d2f78a438d5b295"
+    },
+    "metrics.py": {
+      "bytes": 23730,
+      "sha256": "f0b0a1b69b569a0687dd03fa7dfcb7b81004052dacf1ce1219e0394ff402d668"
+    },
+    "scripts/install_lmcache.sh": {
+      "bytes": 3161,
+      "sha256": "5f2feb2660d5272d5661f204b28f738901d5708c3fb9a890c4a1602081d6637e"
+    },
+    "scripts/prepare_data.py": {
+      "bytes": 2268,
+      "sha256": "fa7ab787d6d0e74ac181cf267ec5f4ed2e141ee0721f43ce6fdc75ea925a6192"
+    },
+    "scripts/run.sh": {
+      "bytes": 444,
+      "sha256": "afc27b18854175801a962bf1d10540bb1f78749579f32208b634b897304926d3"
+    },
+    "scripts/run_all.sh": {
+      "bytes": 821,
+      "sha256": "ac1606cf337e9504025598ebce7bbfe9d599865807c4ae4459b0fd559bd44cf3"
+    },
+    "tests/test_backup_runtime.py": {
+      "bytes": 68510,
+      "sha256": "cff4d8d3154b41b548de9c13f06b0d6297061fa19e25544a729ca3e6fe53aa5d"
+    },
+    "tests/test_fixed_prefix.py": {
+      "bytes": 6017,
+      "sha256": "9c205efc5dc7f49b02350ba839532f45ef191d72df7b0a3e5828ca352af1f4d9"
+    },
+    "tests/test_portable_experiments.py": {
+      "bytes": 12647,
+      "sha256": "55e032018e791b2229ed625d025f5a957d5e78f3933d2a44eb301207d725c117"
+    },
+    "workload.py": {
+      "bytes": 16900,
+      "sha256": "2e406ace28c79eab3aa23c0df9bb1bc9b42fb9fb9d8da5ad9bf91021f42a1e22"
+    }
+  }
+}

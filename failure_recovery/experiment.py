@@ -16,35 +16,38 @@ import time
 
 from workload import worker_workload, validate_replicas
 
-from .cpu_kv import SharedKVPool, WallProfile, profile_phase, apply_manifest_delta, materialize_manifest
+from .cpu_kv import (PREFIX_BACKUP_POLICIES, SharedKVPool, WallProfile, profile_phase,
+                     apply_manifest_delta, materialize_manifest)
 from .engine import ReplayContext, worker_main
 from .report import (FAILURE_REPORT_FILES as RESULT_FILES,
     write_failure_report as write_result, write_failure_comparison,
     initialize_results, compact_record, metric_summary, observation_summary,
     _failure_number, percentile)
-from .scheduling import (assign_recovery_requests as recovery_assignment,
-                        order_recovery_requests, forwarding_assignment,cache_prefix_comparisons,
-                        recovery_plan_config,reuse_recovery_plan)
+from .scheduling import (build_recovery_queues, forwarding_assignment,
+                        recovery_plan_config,reuse_recovery_plan,restore_completed_recovery_plan)
 
 
 def experiment_config(args, engines=()):
     """提取实验配置和引擎身份，供三份结果文档记录同一组设定。"""
     keys = ('model', 'trace', 'survivor_trace', 'gpus', 'aggregate_offered_qps', 'per_instance_qps',
             'source_qps', 'survivor_qps', 'instance_qps', 'failure_stability_scope', 'cpu_kv_backup_gb',
-            'cpu_kv_backup_bytes','backup_policy','kv_restore_mode','kv_load_policy','inference_replay','inference_replay_dir',
+            'cpu_kv_backup_bytes','lmcache_cpu_bytes','backup_policy','kv_restore_mode','kv_load_policy','kv_preregister_target_pool',
+            'suffix_batch_policy','inference_replay','inference_replay_dir',
             'replay_backup_mode','profile_backup_overhead','profile_dir','replay_diagnostics_dir',
             'manifest_mode','manifest_debug_oracle',
             'ttft_stability', 'ttft_relative_tolerance', 'ttft_absolute_tolerance_ms',
             'ingress_policy',
-            'qps_scope', 'arrival', 'request_routing', 'trace_order', 'cpu_cache_gb',
-            'gpu_memory_utilization', 'max_num_seqs', 'batch_tokens', 'max_model_len', 'dtype',
+            'qps_scope', 'arrival', 'request_routing', 'trace_order', 'trace_shuffle_seed', 'cpu_cache_gb',
+            'gpu_memory_utilization', 'max_num_seqs', 'batch_tokens', 'max_model_len', 'dtype', 'eager',
             'warmup', 'window', 'max_duration', 'recovery_drain', 'recovery_mode', 'require_stable_before_failure', 'failure_when_busy',
             'recovery_cache_policy', 'recovery_scheduler', 'recovery_execution', 'recovery_order', 'comparison_orders', 'comparison_cases', 'comparison_repeats', 'kv_min_shared_tokens', 'kv_split_factor',
-            'seed', 'failure_time_s', 'failure_delay', 'comparison_failure_times_s', 'latency_measurement', 'trace_workloads')
+            'seed', 'failure_time_s', 'failure_delay', 'comparison_failure_times_s', 'latency_measurement',
+            'source_submission_order', 'trace_workloads')
     return dict({k:getattr(args,k) for k in keys if hasattr(args,k)},
                 backup_pool_definition='source_shared_cpu_hash',
                 batch_invariant=os.environ.get('VLLM_BATCH_INVARIANT','0')=='1',
                 engines=[dict(worker=e['worker'],gpu=e['gpu'],dtype=e['dtype'],kv_blocks=e['kv_blocks'],
+                    cpu_pool_registration_s=e.get('cpu_pool_registration_s',0.),
                     device_name=e['identity']['device_name'],trace=e['identity']['trace']) for e in engines])
 
 
@@ -53,9 +56,11 @@ class FailureCoordinator:
 
     只协调进程和元数据，不执行模型前向，也不通过管道传输 KV 张量。
     """
-    def __init__(self, args, connections, output, start, engines=None, cpu_metadata=None, context=None):
+    def __init__(self, args, connections, output, start, engines=None, cpu_metadata=None, context=None,
+                 stop_at_prefailure=False):
         self.args, self.connections, self.output, self.start = args, connections, output, start
         self.context = context or ReplayContext()
+        self.stop_at_prefailure = stop_at_prefailure
         self.profiler=WallProfile(getattr(args,'profile_backup_overhead',False),start)
         # 三类消息分别按逻辑 worker 存储，只有收齐当前阶段才进入下一阶段。
         self.snapshots, self.acks, self.results = {}, {}, {}
@@ -68,8 +73,9 @@ class FailureCoordinator:
 
     @staticmethod
     def public_snapshot(snapshot):
-        omitted = {'checkpoints', 'waiting_requests', 'future_requests', 'latencies', 'scheduler_running_ids',
-                   'source_indices', 'source_lines', 'scheduled_ids', 'kind','cpu_directory','stopped_monotonic_s'}
+        omitted = {'checkpoints', 'waiting_requests', 'future_requests', 'latencies', 'wall_latencies', 'scheduler_running_ids',
+                   'source_indices', 'source_lines', 'scheduled_ids', 'kind','cpu_directory','stopped_monotonic_s',
+                   'normal_step_samples', 'recovery_cached_blocks'}
         row = {k: v for k, v in snapshot.items() if k not in omitted}
         row['requests'] = [compact_record(r) for r in row.get('requests', [])]
         return row
@@ -94,7 +100,11 @@ class FailureCoordinator:
             self.snapshots[worker] = message
             if len(self.snapshots) == self.args.instances:
                 self.profiler.stop()
-                self.dispatch()
+                if self.stop_at_prefailure:
+                    for connection in self.connections:
+                        connection.send(dict(action='stop'))
+                else:
+                    self.dispatch()
             return True
         if kind == 'result':
             self.results[worker] = message.pop('failure_results')
@@ -221,23 +231,43 @@ class FailureCoordinator:
                             if self.context.inference_only else source['time_s'])
         schedule_started=time.perf_counter()
         config=recovery_plan_config(list(range(1,self.args.instances)),self.args.recovery_scheduler,
-            self.args.recovery_mode,self.args.kv_min_shared_tokens,self.args.kv_split_factor,self.args.recovery_order)
-        self.assignments=reuse_recovery_plan(self.recovery_plan,checkpoints,**config)
-        plan_reused=self.assignments is not None
-        if not plan_reused:
-            # 没有预测或输入已改变才重算；CPU 备份覆盖不参与分配/排序。
-            with cache_prefix_comparisons():
-                self.assignments = recovery_assignment(checkpoints, config['survivors'],
-                    self.args.recovery_scheduler,self.args.recovery_mode,self.args.kv_min_shared_tokens,self.args.kv_split_factor)
-                self.assignments = {w:order_recovery_requests(items,self.args.recovery_order,
-                    self.args.recovery_mode) for w,items in self.assignments.items()}
+            self.args.recovery_mode,self.args.kv_min_shared_tokens,self.args.kv_split_factor,
+            self.args.recovery_order,getattr(self.args,'source_submission_order',False))
+        completed_plan=None
+        if getattr(self.args,'cpu_kv_backup_gb',0):
+            # 冻结目录自带已完成保护的计划；不能采用后台尚未完成的新预测版本。
+            completed_plan=source.get('cpu_recovery_plan',self.recovery_plan)
+            self.assignments=restore_completed_recovery_plan(completed_plan,checkpoints,
+                placement_policy=getattr(self.args,'backup_placement_policy','replan'),**config)
+            plan_reused=completed_plan is not None
+        else:
+            self.assignments=reuse_recovery_plan(self.recovery_plan,checkpoints,**config)
+            plan_reused=self.assignments is not None
+        if not getattr(self.args,'cpu_kv_backup_gb',0) and not plan_reused:
+            # 故障时缺失量策略使用当前 READY/APC；其他策略沿用原有输入长度估计。
+            available = {}
+            if self.args.recovery_scheduler == 'recompute-balanced':
+                available['target_cached_blocks'] = {
+                    worker: snapshot['recovery_cached_blocks']
+                    for worker, snapshot in self.snapshots.items() if worker != 0}
+            self.assignments = build_recovery_queues(checkpoints, **config, **available)
         scheduling_ms=1000*(time.perf_counter()-schedule_started)
         self.forwarding = forwarding_assignment(source['waiting_requests'], source['future_requests'], list(self.assignments))
         if {r['original_request_id'] for items in self.forwarding.values() for r in items} & set(source['running_ids']):
             raise RuntimeError('Forwarded traffic overlaps the running recovery cohort')
         self.plan = dict(status='scheduled', failed_worker=0, failed_gpu=self.args.gpus[0],
             recovery_plan_reused=plan_reused,recovery_scheduling_ms=scheduling_ms,
-            recovery_plan_version=self.recovery_plan['version'] if plan_reused else None,
+            recovery_plan_version=(completed_plan or self.recovery_plan)['version'] if plan_reused else None,
+            recovery_plan_locked=bool(getattr(self.args,'cpu_kv_backup_gb',0)),
+            recovery_append_policy=('prefix-then-load'
+                if getattr(self.args,'backup_placement_policy','replan')=='fixed-prefix'
+                else 'equal' if self.args.recovery_scheduler=='equal' else 'prefill-balanced'),
+            recovery_placement_policy=getattr(self.args,'backup_placement_policy','replan'),
+            recovery_plan_backup_step=completed_plan.get('backup_step') if completed_plan else None,
+            recovery_plan_forecast_step=completed_plan.get('forecast_step') if completed_plan else None,
+            recovery_new_requests=(sum(r['request_id'] not in set(completed_plan['request_ids'])
+                                      for r in checkpoints) if completed_plan else
+                                   len(checkpoints) if getattr(self.args,'cpu_kv_backup_gb',0) else 0),
             recovery_protocol='running_priority_and_forward_all_v3', latency_measurement=self.args.latency_measurement,
             source_trace=self.args.trace, survivor_trace=self.args.survivor_trace,
             recovery_cache_policy=self.args.recovery_cache_policy, recovery_mode=self.args.recovery_mode,
@@ -270,7 +300,10 @@ class FailureCoordinator:
                 source_remaining_tokens=r['output_length']-len(r['generated_token_ids']),
                 estimated_prefill_tokens=r['estimated_prefill_tokens'],recovery_group=r.get('recovery_group'),
                 group_position=r.get('group_position'),queue_rank=r.get('queue_rank'),
-                input_length=r['input_length'], output_length=r['output_length'])
+                input_length=r['input_length'], output_length=r['output_length'],
+                **{key: r[key] for key in ('allocation_recompute_tokens', 'allocation_load_tokens',
+                                          'cpu_prefix_tokens', 'target_prefix_tokens', 'assigned_prefix_tokens')
+                   if key in r})
                 for w, items in self.assignments.items() for r in items],
             forwarding_assignment=[dict(original_request_id=r['original_request_id'], request_id=r['request_id'],
                 source_line=r['source_index']+1, target_worker=w, target_gpu=self.args.gpus[w],
@@ -284,6 +317,9 @@ class FailureCoordinator:
                                   if r['recovery_id']==entry['recovery_id'])
                 manifest=checkpoint['cpu_kv']
                 entry['cpu_backup_tokens'] = len(manifest.get('blocks',manifest['slots']))*16
+                entry.update({key:manifest[key] for key in
+                    ('backup_snapshot_step','recovery_target_step','backup_lag_steps','missing_computed_tokens')
+                    if key in manifest})
                 refs=manifest.get('blocks',[])
                 entry['cpu_backup_ranges'] = ([(refs[0]['logical_block']*16,
                     (refs[-1]['logical_block']+1)*16)] if refs else [])
@@ -419,7 +455,8 @@ class FailureCoordinator:
         return summary
 
 
-def run_workers(args, requests, arrivals, output, capture=None, context=None, pool=None):
+def run_workers(args, requests, arrivals, output, capture=None, context=None, pool=None, native_runner=None,
+                stop_at_prefailure=False):
     # 父进程持有匿名 RAM，源实例 0 退出后备份仍在；
     # 旧策略对照每轮共用一池，让不同排队策略读取同一检查点。
     """用 requests 与 arrivals 启动一组四实例，返回恢复 summary。
@@ -434,6 +471,11 @@ def run_workers(args, requests, arrivals, output, capture=None, context=None, po
     ctx = mp.get_context('spawn')
     if getattr(args, 'failure_when_busy', False):
         context = replace(context, failure_event=ctx.Event())
+    if (native_runner is None and pool is not None and getattr(args, 'kv_preregister_target_pool', False)
+            and args.cpu_kv_backup_gb and args.kv_load_policy == 'demand'
+            and args.backup_policy in PREFIX_BACKUP_POLICIES and args.replay_backup_mode == 'async'
+            and (not context.mode or context.inference_only)):
+        context = replace(context, source_pool_registered=ctx.Event())
     processes, connections, ready = [], [], []
     failure=None
     failed=False
@@ -447,7 +489,7 @@ def run_workers(args, requests, arrivals, output, capture=None, context=None, po
             local.per_instance_qps = args.instance_qps[worker]
             process = ctx.Process(target=worker_main, args=(
                 worker, gpu, local, worker_requests, worker_arrivals,
-                str(output), child, worker_context))
+                str(output), child, worker_context), kwargs={'native_runner': native_runner} if native_runner else {})
             # spawn 前就设置设备掩码，避免子进程早期导入看到其他 GPU。
             os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu)
             process.start()
@@ -468,12 +510,28 @@ def run_workers(args, requests, arrivals, output, capture=None, context=None, po
                 pending.remove(connection)
         validate_replicas(args, ready)
         start = time.perf_counter()+2
-        failure = FailureCoordinator(args, connections, output, start, engines=ready,
-            cpu_metadata=pool.metadata if pool is not None else None, context=context)
+        if native_runner is None:
+            failure = FailureCoordinator(args, connections, output, start, engines=ready,
+                cpu_metadata=pool.metadata if pool is not None else None, context=context,
+                stop_at_prefailure=stop_at_prefailure)
         for connection in connections:
             connection.send(dict(start=start))
         pending = set(connections)
         deadline = start+args.max_duration+args.recovery_drain+120
+        if native_runner is not None:
+            results = []
+            while pending:
+                readable = wait(pending, timeout=max(0., deadline-time.perf_counter()))
+                if not readable:
+                    raise TimeoutError('Native inference baseline timed out')
+                for connection in readable:
+                    message = connection.recv()
+                    if message['kind'] != 'result':
+                        failed = True
+                        raise RuntimeError(message.get('traceback', str(message)))
+                    results.append(message)
+                    pending.remove(connection)
+            return dict(engines=ready, results=sorted(results, key=lambda row: row['worker']))
         while pending:
             with failure.profiler.stage('coordinator_wait'):
                 readable = wait(pending, timeout=min(5., max(0., deadline-time.perf_counter())))
@@ -494,9 +552,14 @@ def run_workers(args, requests, arrivals, output, capture=None, context=None, po
                     pending.remove(connection)
                 else:
                     raise RuntimeError(f'Unexpected worker message: {kind}')
+        if stop_at_prefailure:
+            return dict(engines=ready, snapshots=[row for _, row in sorted(failure.snapshots.items())])
         summary = failure.finalize()
         if capture is not None:
             capture.update(before=failure.before_report,plan=failure.plan,after=failure.after_report)
+            if getattr(args, 'measure_prefailure_wall', False):
+                capture['wall_latencies'] = [dict(gpu=args.gpus[w], records=state['wall_latencies'])
+                                             for w, state in sorted(failure.snapshots.items())]
         return summary
     finally:
         if failure is not None and failure.profiler.enabled:
@@ -571,7 +634,8 @@ def compare_recovery_schedulers(args, requests, arrivals, output):
                 reference = state if reference is None else reference
                 if state!=reference:
                     raise RuntimeError('Comparison changed the fault cohort, source progress or background state')
-                placed = sorted((r['original_request_id'],r['target_worker'],r.get('recovery_group'))
+                placed = sorted((r['original_request_id'],r['target_worker'],
+                                 r.get('recovery_group') if strategy.startswith('kv-aware') else None)
                                 for r in captured['plan']['assignment'])
                 if placed!=placements.setdefault(strategy,placed):
                     raise RuntimeError('Queue order comparison unexpectedly changed GPU placement')

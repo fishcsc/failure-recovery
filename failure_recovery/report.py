@@ -99,6 +99,8 @@ def observation_summary(loads, batches, lower=0., upper=math.inf):
 
 FAILURE_REPORT_FILES = ('before_failure.md', 'failure_schedule.md', 'after_recovery.md')
 RECOVERY_STRATEGY_NAMES = {'equal':'按请求数均分','prefill-balanced':'按新增 prefill 负载均衡',
+                           'recompute-balanced':'按可用 KV 扣除后的重算量贪心均衡',
+                           'kv-aware-no-balanced':'共享前缀整组轮询',
                            'kv-aware':'共享前缀分组并平衡 prefill'}
 
 
@@ -155,6 +157,15 @@ def cpu_backup_evidence(items):
                  for label,s in items if s and s.get('queue_prediction_calls')]
     if predictions:
         text+='\n\n'+_failure_table(['轮次/GPU','在线恢复队列预测次数','预测CPU耗时ms'],predictions)
+    background=[[label,s.get('source_step'),s.get('processed_snapshot_step'),
+                 s.get('completed_backup_step'),s.get('completed_backup_lag_steps'),
+                 s.get('coalesced_snapshots')]
+                for label,s in items if s and s.get('background_backup')]
+    if background:
+        text+='\n\n'+_failure_table(['轮次/GPU','恢复目标Step','已处理快照Step',
+            '最近完成保护的快照Step','落后Step','合并过时快照数'],background)
+        text+='\n\n后台保护不阻塞下一轮推理；故障只使用已发布READY块。落后步数表示副本来源的年龄，实际补算量另按请求记录。'
+        text+='槽位及累计量取最近一次后台发布时刻，可能不包含故障时尚在准备的任务。'
     reclaim=[[label,*[s['allocation_reclaim'][key] for key in
         ('checks','released_blocks','freed_gpu_blocks','retries','retry_successes')]]
         for label,s in items if s and 'allocation_reclaim' in s]
@@ -278,16 +289,52 @@ def failure_markdown(name, data):
                      f"策略：{RECOVERY_STRATEGY_NAMES[strategy]}。恢复请求进入等待队首，原有 running 继续执行；后续流量仍按原到达时间均分转发。")
         if strategy=='kv-aware':
             parts.append(f"最小共享前缀：{data['kv_min_shared_tokens']} tokens；拆组系数：{data['kv_split_factor']:g}。")
+        elif strategy=='kv-aware-no-balanced':
+            parts.append(f"最小共享前缀：{data['kv_min_shared_tokens']} tokens。")
         order = data.get('recovery_order','source')
         parts.append(f'目标实例内队列顺序：`{order}`；全部请求直接入队，无外层组内等待。')
+        if data.get('recovery_placement_policy')=='fixed-prefix':
+            parts.append('在线预测固定旧请求的目标；新请求先比较本目标活跃请求可提供的共享前缀，'
+                         '前缀相同时选择预计补算负载最小的实例。卡内仍执行配置的排序规则。')
         if 'recovery_plan_reused' in data:
             method = (f"复用故障前预测计划（版本 {data['recovery_plan_version']}）"
                       if data['recovery_plan_reused'] else '故障时计算恢复计划')
+            if data.get('recovery_plan_backup_step') is not None:
+                method=(f"沿用已完成备份 Step {data['recovery_plan_backup_step']} 的计划"
+                        f"（预测于 Step {data['recovery_plan_forecast_step']}）")
+            elif data.get('recovery_plan_locked') and not data['recovery_plan_reused']:
+                method=('尚无完成的备份计划，故障请求按 equal 轮询分配'
+                        if data.get('recovery_append_policy')=='equal' else
+                        ('尚无完成的备份计划，故障请求按缺失量 balanced 分配'
+                         if strategy=='recompute-balanced' else
+                         '尚无完成的备份计划，故障请求按完整输入长度 balanced 分配'))
             parts.append(f"计划来源：{method}；故障时校验/计算耗时："
                          f"{number(data['recovery_scheduling_ms'])} ms。")
+            if data.get('recovery_new_requests'):
+                rule=('按共享前缀优先、预计补算负载次优分配'
+                      if data.get('recovery_append_policy')=='prefix-then-load' else
+                      '按 source 顺序 equal 轮询，不比较负载'
+                      if data.get('recovery_append_policy')=='equal' else
+                      ('扣除 READY CPU 前缀后均衡分配' if strategy=='recompute-balanced' else
+                       '按完整输入长度均衡分配，不抵扣 CPU 备份'))
+                parts.append(f"旧计划之外新增 {data['recovery_new_requests']} 个故障请求，"
+                             f'{rule}，追加到保留队列的末尾。')
         if data.get('recovery_cache_policy')=='shared':
             parts.append('缓存统一共享：组内、组外及正常请求可按真实前缀匹配；前缀组仅用于调度。')
-        if order != 'source':
+        if strategy == 'recompute-balanced' and not data.get('recovery_plan_locked'):
+            parts.append(
+                '按源请求顺序逐个分配，选择“目标已有恢复负载 + 此请求缺失 tokens”最小的实例。'
+                '扣除故障时实际 READY CPU 前缀、目标 GPU 已有连续前缀，以及已分配请求预计形成的共享前缀，'
+                '重叠部分取最大值，至少留一个 token 前向。'
+                '估计未预知后续 APC 淘汰和抢占，实际 Prefill 另见恢复结果。')
+            parts.append(table(
+                ['请求', '目标 GPU', 'READY CPU 前缀', '目标 GPU 前缀', '已分配请求可共享',
+                 '分配时重算量', '分配后累计重算量', '最终队列预计 Prefill'],
+                [[r['original_request_id'], r['target_gpu'], r['cpu_prefix_tokens'],
+                  r['target_prefix_tokens'], r['assigned_prefix_tokens'], r['allocation_recompute_tokens'],
+                  r['allocation_load_tokens'], r['estimated_prefill_tokens']] for r in sorted(
+                      assigned, key=lambda r: (r['target_worker'], r['queue_rank']))]))
+        if order != 'source' or data.get('recovery_plan_backup_step') is not None:
             parts.append(table(['目标 GPU','恢复队首 → 队尾'],[
                 [gpu,' → '.join(r['original_request_id'] for r in
                     sorted((r for r in assigned if r['target_gpu']==gpu),key=lambda r:r.get('queue_rank',0)))]
@@ -312,17 +359,25 @@ def failure_markdown(name, data):
             for gpu in targets]))
         parts.append('## 故障请求')
         cpu_mode=any('cpu_backup_tokens' in r for r in assigned)
+        background_mode=any('backup_lag_steps' in r for r in assigned)
+        show_groups=any(r.get('recovery_group') for r in assigned)
         if cpu_mode:
             parts.append('备份区间为故障时已确认 READY 的 KV，按“原 prompt + 已确认输出”从 0 编号，'
                          '使用左闭右开区间；共享区间按请求分别列出，物理内存只计一份。')
+        if background_mode:
+            parts.append('备份快照Step表示所选KV已完成保护的状态版本；若所选区间没变，可直接复用旧副本，'
+                         '无需重复D2H。缺失已算tokens仅统计故障前已经计算、但当前备份未覆盖的量。')
         parts.append(table(['请求编号','输入 tokens','已生成 / 总输出','已计算tokens','故障阶段','目标 GPU','队列位置']+
-                           (['前缀组'] if strategy=='kv-aware' else [])+
-                           (['READY备份区间','备份tokens'] if cpu_mode else []),[
+                           (['前缀组'] if show_groups else [])+
+                           (['READY备份区间','备份tokens'] if cpu_mode else [])+
+                           (['备份快照Step','落后Step','缺失已算tokens'] if background_mode else []),[
             [r['original_request_id'],r.get('input_length'),
              f"{r.get('source_generated_tokens','—')} / {r.get('output_length','—')}",r.get('source_computed_tokens'),
              r.get('source_phase'),r['target_gpu'],r.get('queue_rank','—')]+
-             ([r.get('recovery_group')] if strategy=='kv-aware' else [])+
-             ([backup_range_text(r.get('cpu_backup_ranges',[])),r.get('cpu_backup_tokens',0)] if cpu_mode else [])
+             ([r.get('recovery_group')] if show_groups else [])+
+             ([backup_range_text(r.get('cpu_backup_ranges',[])),r.get('cpu_backup_tokens',0)] if cpu_mode else [])+
+             ([r.get('backup_snapshot_step'),r.get('backup_lag_steps'),r.get('missing_computed_tokens')]
+              if background_mode else [])
             for r in sorted(assigned,key=lambda row:row['original_request_id'])]))
     else:
         if 'summary' not in data:
@@ -388,6 +443,15 @@ def failure_markdown(name, data):
                  number(t['copy_forward_envelope_overlap_ms'])] for t in cpu.get('by_target_transfer',[])]))
             parts.append('各组加载区间可能互相重叠，累计区间耗时不是TTFO关键路径墙钟；'
                 'CUDA包络交集也不等于纯内核重叠。所有加载均在请求入队后，计入TTFT/TTFO。')
+            profiled = [t for t in cpu.get('by_target_transfer',[]) if 'restore_profile' in t]
+            if profiled:
+                timings = ('cuda_host_register', 'restore_prepare', 'dma_descriptors', 'dma_enqueue',
+                           'restore_copy_wait', 'restore_publish')
+                parts.append(table(['GPU', '故障后锁页 ms', '块校验与分配 ms', '复制描述符 ms',
+                                    'DMA 提交 ms', '等待复制 ms', '发布 APC ms'], [
+                    [t['gpu'], *(number(t['restore_profile']['exclusive_ms'].get(key,0.)) for key in timings)]
+                    for t in profiled]))
+                parts.append('每列为该 GPU 的阶段独占墙钟。等待复制与上表的 GPU H2D 时间存在重叠。')
         if data.get('records_path'):
             parts.append(f"故障输入、生成进度和最终Token IDs保存在 `{data['records_path']}`；此文件不包含KV张量字节。")
         evidence = cpu_restore_evidence([('本次',summary)])
@@ -403,11 +467,14 @@ def failure_markdown(name, data):
         parts.append('## 逐故障请求')
         parts.append('批次编号各GPU独立计数；首调度/首token批、全部prefill批和完整调度批范围均分别记录。')
         cpu_mode = 'cpu_kv' in summary
+        show_recomputation = any('recomputed_tokens' in r for r in data.get('recovery_requests', []))
         parts.append(table(['请求编号','目标 GPU','TTFT (ms)','TPOT (ms/token)','结果']+
+                           (['TTFO (ms)','重算 tokens'] if show_recomputation else [])+
                            (['READY备份区间','CPU可用tokens','首次调度缓存tokens','首token前补算tokens'] if cpu_mode else [])+
                            ['首调度 / 首token批','prefill批','全部调度批'],[
             [r['original_request_id'],r['target_gpu'],number(r.get('ttft_ms')),number(r.get('tpot_ms')),
              '完成' if r.get('status')=='completed' else '未完成']+
+            ([number(r.get('ttfo_ms')),r.get('recomputed_tokens',0)] if show_recomputation else [])+
             ([backup_range_text(r.get('cpu_backup_ranges',[])),r['cpu_backup_tokens'],
               r.get('gpu_cached_tokens_first_schedule'),r.get('prefill_to_first_tokens')]
              if cpu_mode else [])+
@@ -602,14 +669,15 @@ def write_failure_repetitions(output, results, config):
             for strategy in strategies:
                 item = maps.get(strategy,{}).get(a['original_request_id'])
                 cells.append('—' if not item else str(item['target_gpu'])+
-                             (' / '+item['recovery_group'] if strategy=='kv-aware' else ''))
+                             (' / '+item['recovery_group'] if item.get('recovery_group') else ''))
             rows.append([a['original_request_id'],a['input_length'],
                          f"{a['source_generated_tokens']} / {a['output_length']}",a['source_phase'],
                          *([a.get('cpu_backup_tokens',0)] if config.get('cpu_kv_backup_gb') else []),*cells])
         schedule += [f"## 第 {n} 轮：故障于 {number(first['plan']['failure_s'])} 秒",
             table(['请求','输入 tokens','已生成 / 总输出','阶段']+
                   (['CPU可用KV tokens'] if config.get('cpu_kv_backup_gb') else [])+
-                  [{'equal':'equal GPU','prefill-balanced':'prefill GPU','kv-aware':'KV GPU / 组'}[s] for s in strategies],rows)]
+                  [{'equal':'equal GPU','prefill-balanced':'prefill GPU',
+                    'kv-aware-no-balanced':'前缀整组 GPU / 组','kv-aware':'KV 均衡 GPU / 组'}[s] for s in strategies],rows)]
         if len(orders)>1:
             schedule.append('各 GPU：预计新增 prefill tokens；实际队首 → 队尾。')
             schedule.append(table(['策略 / 排队']+[f'GPU {g}' for g in config['gpus'][1:]],[

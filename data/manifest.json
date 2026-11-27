@@ -1,0 +1,20 @@
+{
+  "squality": {
+    "path": "data/SQuALITY/processed_all/squality_requests.jsonl",
+    "sha256": "0088b764454d4883eeff6601ea7d33dd393329b516a5e523119d5a41e0202648",
+    "bytes": 43965281,
+    "rows": 635
+  },
+  "background": {
+    "path": "data/qwen_traceB_blksz_16.jsonl",
+    "sha256": "68e3f98e2d601d60d0abf4b89bc8a3654372abab7b1cde6373a13d0054379d59",
+    "bytes": 96209982,
+    "rows": 172800
+  },
+  "toolagent": {
+    "path": "data/toolagent_trace.jsonl",
+    "sha256": "48a2db1a13d3bc05e6330140c64f604ba366df20d3c9e128b5c35a01c1fa5f71",
+    "bytes": 4415857,
+    "rows": 23608
+  }
+}

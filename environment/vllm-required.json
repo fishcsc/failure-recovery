@@ -1,0 +1,8 @@
+{
+  "base_commit": "2af05512cf94eda87b4eb51e9f1345a12337a36d",
+  "files": {
+    "vllm/v1/core/sched/scheduler.py": "cfbad513b87c186f497d62a811d2df1e87db6da89ad53b51423141c18a222472",
+    "vllm/v1/worker/gpu/model_runner.py": "134a8500e1e1eab0ff8045a7b66f28bab61bf047e912d03823d5a558b26de247"
+  },
+  "unchanged_from_legacy_migration": true
+}

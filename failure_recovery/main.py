@@ -85,7 +85,7 @@ def main(argv=None):
         raise
 
 
-def parse_args(argv=None):
+def parse_args(argv=None, *, source_only=False):
     """解析并校验实验参数，返回带派生速率和故障时刻的 Namespace。
 
     故障时刻由 seed 与预热后区间确定；只做参数准备，不启动 GPU。
@@ -100,7 +100,9 @@ def parse_args(argv=None):
     parser.add_argument('--survivor-qps', type=float, help='Explicit rate of each background instance')
     parser.add_argument('--request-routing', choices=['replicate', 'round-robin'], default='replicate')
     parser.add_argument('--trace-order', choices=['file', 'timestamp'], default='file')
-    parser.add_argument('--model', default='/data1/jhcheng/models/scchen/Qwen3-8B')
+    parser.add_argument('--trace-shuffle-seed', type=int,
+                        help='Shuffle eligible source requests before assigning constant arrival times')
+    parser.add_argument('--model', default=os.environ.get('MODEL', str(ROOT/'models/Qwen3-8B')))
     parser.add_argument('--trace', default=str(ROOT/'data/toolagent_trace.jsonl'))
     parser.add_argument('--survivor-trace',
                         help='Instance 0 uses --trace; every surviving instance replicates this trace')
@@ -123,14 +125,22 @@ def parse_args(argv=None):
     parser.add_argument('--record-recovery-tokens', action='store_true',
                         help='Save fault prompts and recovery IDs to /tmp/<parent>_<output-name>_records.json')
     parser.add_argument('--backup-policy', choices=['none','full','prefix-first','suffix-first',
-                        'request-fifo','group-prefix-queue'], default=None,
+                        'request-fifo','recovery-queue-fifo','group-prefix-queue'], default=None,
                         help='Online source backup policy; defaults to full with a positive CPU budget, otherwise none')
     parser.add_argument('--cpu-kv-backup-bytes', type=int,
                         help='Exact integer CPU pool bytes, exclusive with --cpu-kv-backup-gb; useful for half-slot budgets')
+    parser.add_argument('--backup-placement-policy', choices=['replan','fixed-prefix'], default='replan',
+                        help='Keep old recovery destinations; new requests prefer shared prefixes, then load')
+    parser.add_argument('--backup-pool-policy',choices=['retain-active','reselect'],default='reselect',
+                        help='Reselect by current priority by default; retain-active keeps checkpoints until requests finish')
     parser.add_argument('--kv-restore-mode',choices=['serial','suffix-overlap'],default='serial',
                         help='Serial bulk preload, or overlap suffix H2D with native head recomputation')
     parser.add_argument('--kv-load-policy',choices=['eager','demand'],default='eager',
                         help='Eager cohort preload, or load each prefix group when native scheduling reaches it')
+    parser.add_argument('--kv-preregister-target-pool', action=argparse.BooleanOptionalAction, default=True,
+                        help='Register the shared CPU pool on surviving workers at startup for async prefix/demand recovery')
+    parser.add_argument('--suffix-batch-policy',choices=['fill','small'],default='fill',
+                        help='Fill skips suffix join waiters to schedule other groups; small keeps the native queue-head stop')
     parser.add_argument('--inference-replay', choices=['record','replay'],
                         help='Match native inference steps across independent online backup policies')
     parser.add_argument('--inference-replay-dir',
@@ -171,8 +181,9 @@ def parse_args(argv=None):
                         help='Only require the failed source to be stable by default; background rates are independent')
     parser.add_argument('--failure-when-busy', action='store_true',
                         help='After the random time, fail at the next nonempty source running boundary; notify survivors')
-    parser.add_argument('--recovery-scheduler', choices=['equal','prefill-balanced','kv-aware'], default='equal',
-                        help='Equal counts; full-prefill LPT; or shared-prefix groups with overload splitting')
+    strategies = ('equal','prefill-balanced','recompute-balanced','kv-aware-no-balanced','kv-aware')
+    parser.add_argument('--recovery-scheduler', choices=strategies, default='equal',
+                        help='Equal counts, full-prefill LPT, greedy missing-token balance, or prefix groups')
     queue_orders = ['source','interleave','prefix-shortest','shortest','group-first','group-ratio']
     parser.add_argument('--recovery-order',choices=queue_orders,default='prefix-shortest',
                         help='Within each target: least estimated new prefill first by default; '
@@ -216,6 +227,9 @@ def parse_args(argv=None):
     if not math.isfinite(args.cpu_kv_backup_gb) or args.cpu_kv_backup_gb < 0:
         parser.error('--cpu-kv-backup-gb must be finite and nonnegative')
     args.backup_policy=args.backup_policy or ('full' if args.cpu_kv_backup_gb else 'none')
+    if args.backup_placement_policy=='fixed-prefix' and (not args.cpu_kv_backup_gb
+            or args.backup_pool_policy!='retain-active'):
+        parser.error('fixed-prefix requires positive CPU backups and retain-active')
     if args.kv_restore_mode=='suffix-overlap' and args.backup_policy!='suffix-first':
         parser.error('suffix-overlap requires --backup-policy suffix-first and a positive CPU budget')
     if (args.backup_policy=='none') != (args.cpu_kv_backup_gb==0):
@@ -243,7 +257,11 @@ def parse_args(argv=None):
             or any(not math.isfinite(v) or v < 0 for v in args.failure_delay)
             or args.failure_delay[0] > args.failure_delay[1]):
         parser.error('Failure delay and recovery drain must be finite and nonnegative')
-    if len(args.gpus) < 2:
+    if source_only:
+        if (len(args.gpus) != 1 or args.compare_recovery_schedulers or args.survivor_trace
+                or args.failure_when_busy):
+            parser.error('Source-only benchmarks require exactly one GPU and no survivor configuration')
+    elif len(args.gpus) < 2:
         parser.error('At least two independent instances are required: instance 0 fails')
     if args.warmup+args.failure_delay[1] >= args.max_duration:
         parser.error('The full failure-delay range must fit after warmup and before max-duration')
@@ -255,13 +273,13 @@ def parse_args(argv=None):
         cases = []
         for case in args.comparison_cases:
             parts = case.split('/')
-            if len(parts)!=2 or parts[0] not in ('equal','prefill-balanced','kv-aware') or parts[1] not in queue_orders:
+            if len(parts)!=2 or parts[0] not in strategies or parts[1] not in queue_orders:
                 parser.error('Each --comparison-cases value must be a valid SCHEDULER/ORDER')
             cases.append((parts[0],'prefix-shortest' if parts[1]=='shortest' else parts[1]))
         if len(set(cases))!=len(cases):
             parser.error('--comparison-cases must contain distinct combinations')
-        if any(order in ('group-first','group-ratio') and strategy!='kv-aware' for strategy,order in cases):
-            parser.error('Group queue orders require kv-aware group assignments')
+        if any(order=='group-first' and strategy not in ('kv-aware','kv-aware-no-balanced') for strategy,order in cases):
+            parser.error('group-first requires KV-aware group assignments')
         args.comparison_cases = cases
         args.comparison_orders = list(dict.fromkeys(order for _,order in cases))
     args.recovery_order = 'prefix-shortest' if args.recovery_order=='shortest' else args.recovery_order
@@ -269,14 +287,11 @@ def parse_args(argv=None):
                               for order in (args.comparison_orders or [args.recovery_order])]
     if len(set(args.comparison_orders))!=len(args.comparison_orders):
         parser.error('--comparison-orders must contain distinct queue orders')
-    group_orders = {'group-first','group-ratio'}
-    if (not args.comparison_cases and args.compare_recovery_schedulers and group_orders.intersection(args.comparison_orders)):
-        parser.error('Use --comparison-cases to compare group queue orders only with kv-aware')
-    if not args.compare_recovery_schedulers and args.recovery_order in group_orders and args.recovery_scheduler!='kv-aware':
-        parser.error('Group queue orders require --recovery-scheduler kv-aware')
-    if args.backup_policy=='group-prefix-queue' and (args.recovery_scheduler!='kv-aware'
-                                                   or args.recovery_order!='group-ratio'):
-        parser.error('group-prefix-queue predicts --recovery-scheduler kv-aware --recovery-order group-ratio')
+    if not args.comparison_cases and args.compare_recovery_schedulers and 'group-first' in args.comparison_orders:
+        parser.error('Use --comparison-cases to compare group-first only with KV-aware')
+    if (not args.compare_recovery_schedulers and args.recovery_order=='group-first'
+            and args.recovery_scheduler not in ('kv-aware','kv-aware-no-balanced')):
+        parser.error('group-first requires KV-aware group assignments')
     if args.comparison_repeats<1 or (args.comparison_repeats!=1 and not args.compare_recovery_schedulers):
         parser.error('--comparison-repeats must be positive and requires --compare-recovery-schedulers')
     if args.compare_recovery_schedulers and args.comparison_repeats>1 and args.failure_delay[0]==args.failure_delay[1]:
@@ -285,6 +300,8 @@ def parse_args(argv=None):
     args.comparison_failure_times_s = [args.warmup+failure_rng.uniform(*args.failure_delay)
         for _ in range(args.comparison_repeats)]
     args.failure_time_s = args.comparison_failure_times_s[0]
+    if args.trace_shuffle_seed is not None and args.arrival != 'constant':
+        parser.error('--trace-shuffle-seed requires --arrival constant')
     if args.survivor_trace and args.request_routing != 'replicate':
         parser.error('--survivor-trace requires --request-routing replicate')
     if args.survivor_trace and len(args.gpus) < 2:

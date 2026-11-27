@@ -1,0 +1,12 @@
+{
+  "python": "3.11.16",
+  "torch": "2.13.0+cu132",
+  "vllm": "0.29.1rc1.dev521+g2af05512c.precompiled",
+  "lmcache": "0.5.6",
+  "numpy": "2.2.6",
+  "transformers": "5.17.0",
+  "huggingface-hub": "1.33.0",
+  "tokenizers": "0.23.2",
+  "safetensors": "0.8.0",
+  "note": "这是源服务器已验证环境的记录，不是要求目标服务器重新安装全部软件。"
+}

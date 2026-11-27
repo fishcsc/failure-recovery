@@ -1,11 +1,13 @@
 """在线 CPU KV 备份和故障导入；父进程持有 RAM，源退出后字节仍可访问。
 
-engine 调用 SourceKVBackup 的 submit/poll/freeze，目标用 KVTransfer.restore_cohort 加载。
+engine 调用 BackgroundKVBackup 登记快照，后台复用 SourceKVBackup 选块和发布；
+旧同步对照保留 SourceKVBackup，目标用 KVTransfer.restore_cohort 加载。
 以不可变的完整 16-token 块为单位，经真实 D2H/H2D 与原生 APC 恢复，
 不伪造计算进度；当前只支持 TP=1、一个完整注意力 KV 组。
 """
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from concurrent.futures import CancelledError
 import ctypes
 from functools import wraps
 import hashlib
@@ -13,7 +15,15 @@ import json
 import mmap
 from multiprocessing.reduction import DupFd
 import os
+from queue import Empty, Queue
+import threading
 import time
+from types import SimpleNamespace
+
+
+QUEUE_BACKUP_POLICIES = frozenset(('recovery-queue-fifo', 'group-prefix-queue'))
+PREFIX_BACKUP_POLICIES = frozenset(('prefix-first', 'request-fifo')) | QUEUE_BACKUP_POLICIES
+GROUP_PLAN_REFRESH_STEPS = 16  # 一个 Decode KV 块的生成周期。
 
 
 class WallProfile:
@@ -125,7 +135,7 @@ class CheckpointIndex:
     """
     def __init__(self, capacity):
         self.capacity, self.entries, self.free = capacity, {}, []
-        self.next_slot = self.peak = self.misses = 0
+        self.next_slot = self.peak = self.misses = self.ready_count = 0
         self.generations = {}
         self.evictions = 0
 
@@ -150,13 +160,18 @@ class CheckpointIndex:
     def complete(self, keys):
         """仅在对应 D2H Event 已完成后，把这些 Hash 标为 READY。"""
         for key in keys:
-            self.entries[key][1] = True
+            entry = self.entries[key]
+            if not entry[1]:
+                entry[1] = True
+                self.ready_count += 1
 
     def retain(self, active_keys):
         """回收已 READY 且不再需要的槽位，返回被移除的 Hash。
 
         PENDING 仍有 DMA 写入，不能提前回收供下一次复制使用。
         """
+        if isinstance(active_keys, dict) and self.entries.keys() <= active_keys.keys():
+            return []
         evicted=[]
         for key, (slot, ready) in list(self.entries.items()):
             if ready and key not in active_keys:
@@ -164,6 +179,7 @@ class CheckpointIndex:
                 del self.entries[key]
                 self.free.append(slot)
                 self.evictions+=1
+                self.ready_count-=1
         return evicted
 
     def ref(self, key):
@@ -243,26 +259,31 @@ def select_request_fifo(candidates, capacity, request_order, selected=None, owne
     遇到缺口即停止该请求，不能跨过缺块拼出不可用的前缀。
     """
     ranks={rid:index for index,rid in enumerate(request_order)}
-    if any(row[0] not in ranks for row in candidates):
-        raise ValueError('FIFO backup order must include every candidate request')
+    by_request={}
+    ordered=True
+    for row in candidates:
+        if row[0] not in ranks:
+            raise ValueError('FIFO backup order must include every candidate request')
+        rows=by_request.setdefault(row[0],[])
+        ordered &= not rows or rows[-1][1]<=row[1]
+        rows.append(row)
     selected={} if selected is None else selected
     owners={} if owners is None else owners
-    blocked=set()
-    for rid,position,_,key,block in sorted(candidates,key=lambda c:(ranks[c[0]],c[1])):
-        if rid in blocked:
-            continue
+    # 原生候选在请求内已按位置有序，只排请求，避免对全部历史块做全量排序。
+    for rid in sorted(by_request,key=ranks.__getitem__):
+        rows=by_request[rid] if ordered else sorted(by_request[rid],key=lambda row:row[1])
         positions=owners.setdefault(rid,set())
-        if position in positions:
-            continue
-        if position!=len(positions) or (key not in selected and len(selected)>=capacity):
-            blocked.add(rid)
-            continue
-        selected.setdefault(key,block)
-        positions.add(position)
+        for _,position,_,key,block in rows:
+            if position in positions:
+                continue
+            if position!=len(positions) or (key not in selected and len(selected)>=capacity):
+                break
+            selected.setdefault(key,block)
+            positions.add(position)
     return selected,owners
 
 
-def select_group_prefix_queue(candidates, capacity, request_order, groups):
+def select_group_prefix_queue(candidates, capacity, request_order, groups, selected=None, owners=None):
     """先覆盖各共享组的公共前缀，再按预测目标队列补齐请求，返回选块和位置表。
 
     先按前缀深度轮转各组，避免一个长前缀独占预算；单成员组在第二阶段竞争。
@@ -276,73 +297,157 @@ def select_group_prefix_queue(candidates, capacity, request_order, groups):
         if len(members)<2:
             continue
         available=[by_request.get(rid,{}) for rid in members]
+        length=0
         for position in range(min(map(len,available))):
             rows=[blocks.get(position) for blocks in available]
             if any(row is None for row in rows) or len({row[3] for row in rows})!=1:
                 break
-            heads.append((position,len(heads),rows))
-    selected,owners={},{}
-    for position,_,rows in sorted(heads,key=lambda h:h[:2]):
-        key=rows[0][3]
-        if key not in selected and len(selected)>=capacity:
-            continue
-        if any(len(owners.get(row[0],()))!=position for row in rows):
-            continue
-        selected.setdefault(key,rows[0][4])
-        for rid,_,_,_,_ in rows:
-            owners.setdefault(rid,set()).add(position)
+            length+=1
+        if length:
+            heads.append((available,length))
+    selected={} if selected is None else selected
+    owners={} if owners is None else owners
+    # 各组按深度轮转，顺序与旧的 heads 全量排序相同，不构造所有层的中间行。
+    position=0
+    while heads:
+        remaining=[]
+        for available,length in heads:
+            rows=[blocks[position] for blocks in available]
+            key=rows[0][3]
+            if ((key in selected or len(selected)<capacity)
+                    and all(len(owners.get(row[0],()))>=position for row in rows)):
+                selected.setdefault(key,rows[0][4])
+                for rid,_,_,_,_ in rows:
+                    owners.setdefault(rid,set()).add(position)
+            if position+1<length:
+                remaining.append((available,length))
+        heads=remaining
+        position+=1
     return select_request_fifo(candidates,capacity,request_order,selected,owners)
 
 
+def select_group_candidate_rows(candidate_rows, capacity, request_order, groups, selected=None, owners=None):
+    """在后台的有序页表上执行同一套两阶段选块，复用原生链式 Hash。"""
+    by_request = {rows[0][0]: rows for rows in candidate_rows if rows}
+    heads = []
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        available = [by_request.get(rid, ()) for rid in members]
+        low, high = 0, min(map(len, available))
+        first = available[0]
+        # 原生块 Hash 包含前一块 Hash。有序页表的逻辑块号等于下标时，前面也没有缺页。
+        # 因此只看边界处一块，就能判断此前整段是否连续共享。
+        while low < high:
+            pos = (low + high) // 2
+            key = first[pos][3]
+            if all(rows[pos][1] == pos and rows[pos][3] == key for rows in available):
+                low = pos + 1
+            else:
+                high = pos
+        if low:
+            heads.append((members, first, low))
+
+    selected = {} if selected is None else selected
+    owners = {} if owners is None else owners
+    lengths = {rid: len(positions) for rid, positions in owners.items()}
+    position = 0
+    while heads:
+        remaining = []
+        for members, rows, length in heads:
+            key, block = rows[position][3:]
+            if key in selected or len(selected) < capacity:
+                selected.setdefault(key, block)
+                if position + 1 < length:
+                    remaining.append((members, rows, length))
+                    continue
+                end = position + 1
+            else:
+                end = position
+            # 每个请求只属于一个组。整段结束后一次登记覆盖长度。
+            for rid in members:
+                lengths[rid] = max(lengths.get(rid, 0), end)
+        heads = remaining
+        position += 1
+
+    for rid in request_order:
+        rows = by_request.get(rid)
+        if not rows:
+            continue
+        end = lengths.get(rid, 0)
+        for _, pos, _, key, block in rows[end:]:
+            if pos != end or (key not in selected and len(selected) >= capacity):
+                break
+            selected.setdefault(key, block)
+            end += 1
+        owners[rid] = set(range(end))
+    return selected, owners
+
+
 def predict_backup_queues(requests, survivors, min_shared_tokens=16, split_factor=1.2,
-                          mode='resume', return_plan=False):
-    """用当前 running 的 prompt/已输出 token 模拟 kv-aware/group-ratio。
+                          mode='resume', return_plan=False, strategy='kv-aware',
+                          order='group-ratio', source_arrival_times=None, ready_prefix_tokens=None,
+                          fixed_targets=None):
+    """用当前 running 的输入和已输出 token 模拟配置中的恢复调度。
 
     返回跨目标按队列位置轮转的请求顺序和前缀组；return_plan 额外返回可复用计划。
     不真的迁移请求，也不查看未来流量；恢复输入模式与故障后配置一致。
     """
-    from .scheduling import (assign_recovery_requests,order_recovery_requests,cache_prefix_comparisons,
-                             make_recovery_plan,recovery_plan_config)
+    from .scheduling import (build_recovery_queues, cache_prefix_comparisons, make_recovery_plan,
+                             recovery_plan_config, target_prefix_groups)
     checkpoints=[dict(request_id=r.request_id,prompt_token_ids=list(r.prompt_token_ids),
                       generated_token_ids=list(r.output_token_ids)) for r in requests]
+    if ready_prefix_tokens is not None:
+        for checkpoint in checkpoints:
+            checkpoint['cpu_ready_prefix_tokens'] = ready_prefix_tokens.get(checkpoint['request_id'], 0)
+    if order == 'source' and source_arrival_times is not None:
+        for checkpoint in checkpoints:
+            checkpoint['source_arrival_s'] = source_arrival_times[checkpoint['request_id']]
+    config = recovery_plan_config(survivors, strategy, mode, min_shared_tokens, split_factor,
+                                  order, source_arrival_times is not None)
     with cache_prefix_comparisons():
-        assigned=assign_recovery_requests(checkpoints,survivors,'kv-aware',mode,
-                                          min_shared_tokens,split_factor)
-        queues={worker:order_recovery_requests(rows,'group-ratio',mode)
-                for worker,rows in assigned.items()}
-        if return_plan:
-            config=recovery_plan_config(survivors,'kv-aware',mode,min_shared_tokens,split_factor,'group-ratio')
-            plan=make_recovery_plan(checkpoints,queues,**config)
+        queues = build_recovery_queues(checkpoints, **config, fixed_targets=fixed_targets)
+        groups = {}
+        for rows in queues.values():
+            # 分组只供选块。Equal/源顺序的恢复队列保持原有入队和加载方式。
+            for rid, group in target_prefix_groups(rows, mode, min_shared_tokens).items():
+                groups.setdefault(group, []).append(rid)
+        plan = make_recovery_plan(checkpoints, queues, **config) if return_plan else None
+        if plan is not None and fixed_targets is not None:
+            plan['placement_policy'] = 'fixed-prefix'
+            plan['fixed_targets'] = dict(fixed_targets)
+            plan['fixed_targets'].update({row['request_id']: worker
+                for worker, rows in queues.items() for row in rows})
     order=[queues[w][position]['request_id']
            for position in range(max(map(len,queues.values()),default=0))
            for w in survivors if position<len(queues[w])]
-    groups={}
-    for rows in queues.values():
-        for row in rows:
-            groups.setdefault(row['recovery_group'],[]).append(row['request_id'])
     if return_plan:
         return order,groups,plan
     return order,groups
 
 
-def select_blocks(candidates, capacity, policy, request_order=None, groups=None):
+def select_blocks(candidates, capacity, policy, request_order=None, groups=None, selected=None, owners=None):
     """按 policy 和物理槽位预算选择块，返回 Hash → GPU 块及请求 → 位置集合。
 
     candidates 每项为（请求、逻辑块号、可用块数、Hash、GPU 块）；
     前缀/后缀从相应一端扩展，遇到预算缺口停止该请求，始终只发布连续区间。
     """
-    if policy in ('request-fifo','group-prefix-queue'):
+    if policy == 'request-fifo' or policy in QUEUE_BACKUP_POLICIES:
         order=request_order if request_order is not None else list(dict.fromkeys(c[0] for c in candidates))
         if policy=='group-prefix-queue':
             if groups is None:
                 raise ValueError('Group-prefix backup needs predicted live groups')
-            return select_group_prefix_queue(candidates,capacity,order,groups)
-        return select_request_fifo(candidates,capacity,order)
+            return select_group_prefix_queue(candidates,capacity,order,groups,selected,owners)
+        return select_request_fifo(candidates,capacity,order,selected,owners)
     if policy not in ('prefix-first','suffix-first'):
         raise ValueError('Unknown selective backup policy')
     ranked=sorted(candidates,key=lambda c:((c[1] if policy=='prefix-first' else c[2]-1-c[1]),c[0],c[3]))
-    selected,owners,blocked={},{},set()
+    selected={} if selected is None else selected
+    owners={} if owners is None else owners
+    blocked=set()
     for rid,position,end,key,block in ranked:
+        if position in owners.get(rid, ()):
+            continue
         if rid in blocked:
             continue
         positions=owners.setdefault(rid,set())
@@ -358,6 +463,142 @@ def select_blocks(candidates, capacity, policy, request_order=None, groups=None)
     return selected,owners
 
 
+def select_prefix_rows(rows_by_request, capacity, *, record_frontier=False):
+    """按（块深度，请求 ID）选择连续前缀，与全量排序的优先级一致。
+
+    每行已按请求内的逻辑位置排列。某个请求遇到缺口或预算无法容纳下一块，
+    其后续块无法构成连续前缀，可停止检查这个请求。共享 Hash 只占一份容量。
+    """
+    rows = sorted((row for row in rows_by_request if row), key=lambda row: row[0][0])
+    selected = {}
+    owners = {row[0][0]: set() for row in rows}
+    depth = 0
+    frontier = None
+    while rows:
+        remaining = []
+        for row in rows:
+            if depth == len(row):
+                continue
+            rid, position, _, key, block = row[depth]
+            if position != depth:
+                continue
+            if key not in selected:
+                if len(selected) == capacity:
+                    continue
+                selected[key] = block
+                frontier = (depth, rid)
+            owners[rid].add(depth)
+            remaining.append(row)
+        rows = remaining
+        depth += 1
+    return (selected, owners, frontier) if record_frontier else (selected, owners)
+
+
+def reuse_full_prefix_selection(rows_by_request, previous_rows, selected, owners, frontier):
+    """预算已满时，若已选前缀仍相同，仅读取分配边界之后新出现的共享页。"""
+    old = {row[0][0]: row for row in previous_rows if row}
+    rows = {row[0][0]: row for row in rows_by_request if row}
+    # 被选中的旧行消失，可能改变全局的第一次出现位置。
+    if any(owners[rid] for rid in old.keys()-rows.keys()):
+        return None
+    current = {}
+    for rid, row in rows.items():
+        previous = old.get(rid)
+        positions = owners.get(rid, ())
+        depth = len(positions)
+        if depth and row is not previous and row[:depth] != previous[:depth]:
+            return None
+        if depth < len(row) and row[depth][1] == depth:
+            # 如果新增候选排在最后一个已选唯一块之前，就可能改变选块顺序。
+            if (depth, rid) <= frontier:
+                return None
+            start = depth
+            while depth < len(row) and row[depth][1] == depth and row[depth][3] in selected:
+                depth += 1
+            if depth != start:
+                positions = set(range(depth))
+        current[rid] = positions if isinstance(positions, set) else set()
+    return current
+
+
+def extend_prefix_selection(rows_by_request, previous_rows, selected, owners, capacity):
+    """池仍有余量且旧前缀不变时，只处理各请求新增的连续候选。"""
+    previous = {row[0][0]: row for row in previous_rows if row}
+    rows = {row[0][0]: row for row in rows_by_request if row}
+    if any(owners[rid] for rid in previous.keys() - rows.keys()):
+        return None
+
+    current, additions = {}, []
+    room = capacity - len(selected)
+    for rid, row in rows.items():
+        old_row = previous.get(rid)
+        positions = owners.get(rid, set())
+        start = depth = len(positions)
+        if depth and row is not old_row and row[:depth] != old_row[:depth]:
+            return None
+        if row is not old_row:
+            while depth < len(row) and row[depth][1] == depth:
+                _, _, _, key, block = row[depth]
+                if key not in selected:
+                    additions.append((depth, rid, key, block))
+                    # 接近容量边界时退回完整排序，处理跨请求去重和竞争。
+                    if len(additions) >= room:
+                        return None
+                depth += 1
+        current[rid] = set(range(depth)) if depth != start else positions
+
+    new_blocks = {}
+    for _, _, key, block in sorted(additions, key=lambda item: item[:2]):
+        new_blocks.setdefault(key, block)
+    return new_blocks, current
+
+
+def choose_backup_blocks(candidates, capacity, policy, requests, running, queue_config=None,
+                         prediction_cache=None, profiler=None, *, plan_requests=None, candidate_rows=None,
+                         selected=None, owners=None):
+    """纯 CPU 决策：同一实现供串行控制和独立规划进程使用，不读 GPU/槽位状态。"""
+    profiler=profiler or WallProfile()
+    order=groups=plan=None
+    prediction_ms=0.
+    if policy=='request-fifo':
+        ordered=sorted(enumerate(requests),key=lambda item:(getattr(item[1],'arrival_time',0),item[0]))
+        order=[r.request_id for _,r in ordered]
+    if policy in QUEUE_BACKUP_POLICIES:
+        signature = None
+        if plan_requests is not None and all(hasattr(r, 'backup_identity') for r in plan_requests):
+            resume = queue_config.get('mode', 'resume') == 'resume'
+            signature = tuple((r.request_id, r.backup_identity,
+                               tuple(r.output_token_ids) if resume else ()) for r in plan_requests)
+        if plan_requests is None or (signature is not None and prediction_cache is not None
+                                     and prediction_cache[0] == signature):
+            _,order,groups=prediction_cache or (None, (), {})
+            profiler.add('backup_prediction_cache_hits',1)
+        else:
+            begin=time.perf_counter()
+            with profiler.stage('backup_queue_prediction'):
+                order,groups,plan=predict_backup_queues(plan_requests,**queue_config,return_plan=True)
+            prediction_ms=1000*(time.perf_counter()-begin)
+            prediction_cache=(signature,order,groups)
+        if plan_requests is None:
+            # 在线计划用于选块。已退出请求不再占组位，新请求可先用剩余预算。
+            live = {r.request_id for r in running}
+            planned = set(order)
+            order = [rid for rid in order if rid in live]
+            order.extend(r.request_id for r in running if r.request_id not in planned)
+            groups = {group: [rid for rid in members if rid in live]
+                      for group, members in groups.items()}
+    with profiler.stage('block_selection'):
+        if candidate_rows is None:
+            selected,owners=select_blocks(candidates,capacity,policy,order,groups,selected,owners)
+        else:
+            # 恢复队列 FIFO 直接走第二阶段。两种策略共用预测队列和物理块去重。
+            selected,owners=select_group_candidate_rows(candidate_rows,capacity,order,
+                groups if policy=='group-prefix-queue' else {},selected,owners)
+    return dict(selected=selected,owners=owners,plan=plan,prediction_ms=prediction_ms,
+                prediction_cache=prediction_cache)
+
+
+
 class KVTransfer:
     """管理真实 GPU KV 视图、共享 CPU 映射和复制流，供源备份和目标导入使用。"""
     REGISTER_CHUNK = 64 * 1024**2
@@ -369,6 +610,7 @@ class KVTransfer:
         """
         import torch
         from vllm.v1.kv_cache_interface import FullAttentionSpec, group_kernel_blocks
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
         from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 
         self.torch, self.scheduler = torch, scheduler
@@ -380,6 +622,12 @@ class KVTransfer:
         spec = group.kv_cache_spec
         if not isinstance(spec, FullAttentionSpec) or spec.block_size != 16:
             raise ValueError('CPU KV recovery requires full attention and 16-token blocks')
+        manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+        # 逐完整块命中的 FullAttention 表在分配时只追加，抢占时换一张表。
+        # 支持部分块命中的路径可能原地 CoW，仍逐次比较完整页表。
+        self.append_only_tables = (manager.req_to_blocks
+            if type(manager) is FullAttentionManager
+            and manager.block_pool.hash_block_size == spec.block_size else None)
         runner = engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
         context = runner.compilation_config.static_forward_context
         self.views, self.layout, self.offsets = [], [], []
@@ -406,6 +654,7 @@ class KVTransfer:
         self.memory = mmap.mmap(self.fd, self.size)
         self.base = ctypes.addressof(ctypes.c_char.from_buffer(self.memory))
         self.registered = set()
+        self.pool_registered = False
         self.imports = {}  # 临时持有每个请求的导入块，直到原生块表正式接管。
         self.replay_refs = {}
         # pending 只表示尚未完成拼接的计划，不等于源端 D2H 的 PENDING 槽位。
@@ -416,20 +665,28 @@ class KVTransfer:
     @profile_phase('host_registration')
     def pin_slots(self, slots):
         """按较大内存片注册 CPU 页，避免每个小 KV 块单独做锁页注册。"""
+        if self.pool_registered:
+            return
         for slot in slots:
             begin, end = slot*self.block_bytes, (slot+1)*self.block_bytes
             for chunk in range(begin//self.REGISTER_CHUNK, (end-1)//self.REGISTER_CHUNK+1):
                 if chunk in self.registered:
                     continue
                 offset = chunk*self.REGISTER_CHUNK
-                result = self.cudart.cudaHostRegister(self.base+offset, min(self.REGISTER_CHUNK,self.size-offset))
+                with self.profiler.stage('cuda_host_register'):
+                    result = self.cudart.cudaHostRegister(self.base+offset, min(self.REGISTER_CHUNK,self.size-offset))
                 if result:
                     raise RuntimeError(f'CPU KV cudaHostRegister failed: {result}')
                 self.registered.add(chunk)
                 self.profiler.add('host_registered_bytes',min(self.REGISTER_CHUNK,self.size-offset))
 
+    def register_pool(self):
+        """服务就绪前锁定整个备份池，避免运行中注册 CPU 页拖慢前向提交。"""
+        self.pin_slots(range(self.size//self.block_bytes))
+        self.pool_registered = True
+
     @profile_phase('dma_enqueue')
-    def copy(self, block_ids, slots, to_cpu):
+    def copy(self, block_ids, slots, to_cpu, producer_event=None, commit_lock=None, cancelled=None):
         """按配对的 GPU 块号和 CPU 槽位异步复制所有层，返回 Event 和描述符。
 
         to_cpu=True 为 D2H，否则 H2D；复制流先等待当前计算流，调用本身不等待完成。
@@ -440,23 +697,33 @@ class KVTransfer:
         self.pin_slots(slots)
         with self.profiler.stage('dma_descriptors'):
             src, dst, sizes = [], [], []
+            cpu_slots = [self.base+slot*self.block_bytes for slot in slots]
             for tensor, offset, layout in zip(self.views, self.offsets, self.layout):
                 page = layout[1]
-                for bid, slot in zip(block_ids, slots):
-                    gpu = tensor.data_ptr()+bid*tensor.stride(0)*tensor.element_size()
-                    cpu = self.base+slot*self.block_bytes+offset
-                    src.append(gpu if to_cpu else cpu)
-                    dst.append(cpu if to_cpu else gpu)
-                    sizes.append(page)
+                gpu_base = tensor.data_ptr()
+                # 初始化时已验证物理块步长等于页大小。每层只取一次基址。
+                gpu = [gpu_base+bid*page for bid in block_ids]
+                cpu = [base+offset for base in cpu_slots]
+                src.extend(gpu if to_cpu else cpu)
+                dst.extend(cpu if to_cpu else gpu)
+                sizes.extend([page]*len(cpu_slots))
             descriptors = [torch.tensor(values,dtype=torch.int64,pin_memory=True) for values in (src,dst,sizes)]
         begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        # 先等已有前向写完页，再在独立复制流搬运；完整块不会被后续 Decode 继续写。
-        self.stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(self.stream):
-            begin.record()
-            _custom_ops.swap_blocks_batch(*descriptors,is_src_access_order_any=not to_cpu)
-            end.record()
-        return dict(begin=begin,end=end,descriptors=descriptors,bytes=len(slots)*self.block_bytes)
+        # 后台复制只依赖快照对应的前向，不等待前台随后提交的 Step。
+        # 冻结与真正的 DMA 提交互斥；故障后准备好的描述符也不能再发起写入。
+        with commit_lock if commit_lock is not None else nullcontext():
+            if cancelled is not None and cancelled.is_set():
+                raise CancelledError('Backup frozen before DMA submission')
+            if producer_event is None:
+                self.stream.wait_stream(torch.cuda.current_stream())
+            else:
+                self.stream.wait_event(producer_event)
+            with torch.cuda.stream(self.stream):
+                begin.record()
+                _custom_ops.swap_blocks_batch(*descriptors,is_src_access_order_any=not to_cpu)
+                end.record()
+        return dict(begin=begin,end=end,descriptors=descriptors,producer_event=producer_event,
+                    bytes=len(slots)*self.block_bytes)
 
     def restore(self, request, checkpoint, record=None):
         """单请求兼容入口，返回该请求的导入统计；正式恢复使用 restore_cohort。"""
@@ -464,6 +731,7 @@ class KVTransfer:
         self.restore_cohort([(request,checkpoint,record)])
         return record
 
+    @profile_phase('restore_prepare')
     def _prepare_restore(self, request, checkpoint, record, reserved):
         """为一个请求校验范围、复用已有块并预留缺失页，返回计划/新块/CPU 槽位。
 
@@ -623,6 +891,8 @@ class KVTransfer:
         组内一次去重加载，组外继续使用原生 APC。serial 后缀先算前段再加载；
         suffix-overlap 在该组首次得到调度时发起 H2D，同时允许真实前段计算。
         """
+        # 故障前 profiler 已冻结。恢复用独立计时，记录复制事件之前的主机开销。
+        self.profiler = WallProfile(True)
         self.demand_mode=mode
         self.demand_clock_start=clock_start
         self.demand_groups={}
@@ -660,6 +930,7 @@ class KVTransfer:
                 start=start,end=end,metrics=record,demand_group=key)
         return self.demand_timing
 
+    @profile_phase('restore_load')
     def load_demand(self, request, inside_schedule=False):
         """轮到本组时搬运；调度器内部空间不足则延后到本次前向结束再抢占腾页。
 
@@ -719,7 +990,8 @@ class KVTransfer:
             job=self.copy(ids,slots,False) if ids else None)
         # serial 只等待当前组，不等待后面的组；并行只发起复制，下一轮非阻塞发布 READY。
         if group['job'] and self.demand_mode=='serial':
-            group['job']['end'].synchronize()
+            with self.profiler.stage('restore_copy_wait'):
+                group['job']['end'].synchronize()
         self.poll_demand()
 
     def poll_demand(self):
@@ -731,16 +1003,17 @@ class KVTransfer:
             if job and not job['end'].query():
                 continue
             now=time.perf_counter()
-            for plan in group['plans']:
-                request=plan['request']
-                for begin,end in plan['ranges']:
-                    self.scheduler.kv_cache_manager.block_pool.cache_full_blocks(
-                        request,plan['logical'],begin,end,16,0)
-                cached=self.scheduler.kv_cache_manager.get_computed_blocks(request)[1]
-                plan['metrics'].update(preload_complete=True,native_apc_tokens_after_import=cached,
-                    preload_complete_s=now-self.demand_clock_start)
-                if not plan['start']:
-                    self.pending.pop(request.request_id,None)
+            with self.profiler.stage('restore_publish'):
+                for plan in group['plans']:
+                    request=plan['request']
+                    for begin,end in plan['ranges']:
+                        self.scheduler.kv_cache_manager.block_pool.cache_full_blocks(
+                            request,plan['logical'],begin,end,16,0)
+                    cached=self.scheduler.kv_cache_manager.get_computed_blocks(request)[1]
+                    plan['metrics'].update(preload_complete=True,native_apc_tokens_after_import=cached,
+                        preload_complete_s=now-self.demand_clock_start)
+                    if not plan['start']:
+                        self.pending.pop(request.request_id,None)
             group.update(state='ready',finished=now)
             if job:
                 job.pop('descriptors',None)
@@ -784,7 +1057,9 @@ class KVTransfer:
                 load_bytes=job['bytes'] if job else 0,
                 h2d_gpu_ms=job['begin'].elapsed_time(job['end']) if job else 0.,
                 copy_forward_envelope_overlap_ms=common))
-        self.demand_timing.update(groups=rows,copy_forward_envelope_overlap_ms=overlap)
+        self.profiler.stop()
+        self.demand_timing.update(groups=rows,copy_forward_envelope_overlap_ms=overlap,
+                                  restore_profile=self.profiler.snapshot())
         return self.demand_timing
 
     def make_import_room(self, count, reserve):
@@ -972,7 +1247,8 @@ class SourceKVBackup:
 
     临时持有 GPU 引用防止 DMA 期间页被复用，真正容量由 CheckpointIndex 控制。
     """
-    def __init__(self, transfer, policy='full', manifest_mode='delta', debug_oracle=False, queue_config=None):
+    def __init__(self, transfer, policy='full', manifest_mode='delta', debug_oracle=False, queue_config=None,
+                 pool_policy='reselect', placement_policy='replan'):
         self.transfer = transfer
         self.profiler=getattr(transfer,'profiler',None) or WallProfile()
         self.index = CheckpointIndex(transfer.size//transfer.block_bytes)
@@ -983,14 +1259,25 @@ class SourceKVBackup:
         self.operations = []
         self.published, self.dirty = {}, True
         self.policy=policy
+        self.pool_policy=pool_policy
+        if placement_policy=='fixed-prefix' and pool_policy!='retain-active':
+            raise ValueError('Fixed placement requires retain-active CPU backups')
+        self.fixed_targets = {} if placement_policy=='fixed-prefix' else None
+        self.retired_blocks=self.priority_evicted_blocks=0
         self.queue_config=queue_config
-        if policy=='group-prefix-queue' and (not queue_config or not queue_config.get('survivors')):
-            raise ValueError('Group-prefix backup requires surviving instance IDs')
+        if policy in QUEUE_BACKUP_POLICIES and (not queue_config or not queue_config.get('survivors')):
+            raise ValueError('Recovery-queue backup requires surviving instance IDs')
         self.prediction_calls=0
         self.prediction_ms=0.
         self.recovery_plan=None
         self.published_plan_version=0
+        self.completed_recovery_plan=None
+        self.step=0
+        self.completed_step=0
+        self.forecast_step=0
         self.selected,self.owners={},{}
+        self.prefix_rows = None  # 上次选块使用的各请求候选页表。
+        self.prefix_frontier = None
         # selected: Hash→物理 GPU 块；owners: 请求→逻辑位置集合。共享块只计一份容量。
         self.versions={}
         self.selection_calls=self.deferred_additions=0
@@ -1039,6 +1326,8 @@ class SourceKVBackup:
     @staticmethod
     def request_keys(request):
         """生成带 KV 组号的原生 Hash，最多覆盖还需生成下一 token 之前的完整块。"""
+        if hasattr(request, 'kv_backup_keys'):
+            return request.kv_backup_keys
         from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
         return [_key(make_block_hash_with_group_id(h,0))
                 for h in request.block_hashes[:(request.num_tokens-1)//16]]
@@ -1105,7 +1394,10 @@ class SourceKVBackup:
         for rid,request in requests.items():
             state=self.published.get(rid)
             length=min(len(request.block_hashes),(request.num_tokens-1)//16)
-            if state is not None and state['request'] is request and len(state['keys'])==length:
+            same_request=(state is not None and (state['request'] is request or
+                (hasattr(request,'backup_identity') and
+                 getattr(state['request'],'backup_identity',None)==request.backup_identity)))
+            if same_request and len(state['keys'])==length:
                 continue
             keys=self.request_keys(request)  # 沿用原生键转换，不另外缓存候选 Hash。
             if state is None:
@@ -1114,7 +1406,9 @@ class SourceKVBackup:
                 self.published[rid]=state
             old=state['keys']
             positions=self.dirty_positions.setdefault(rid,set())
-            for position in range(max(len(old),len(keys))):
+            common = min(len(old), len(keys))
+            start = common if same_request and old[:common] == keys[:common] else 0
+            for position in range(start,max(len(old),len(keys))):
                 before=old[position] if position<len(old) else None
                 after=keys[position] if position<len(keys) else None
                 if before==after:
@@ -1241,11 +1535,23 @@ class SourceKVBackup:
         return operations
 
     def take_recovery_plan(self, ids):
-        """每个版本只发布一次；把原生 ID 转为父进程/故障检查点使用的公开 ID。"""
-        if self.recovery_plan is None or self.recovery_plan['version']==self.published_plan_version:
+        """选中块全部 READY 后才发布计划，版本绑定完成保护的 Step。"""
+        if (self.recovery_plan is None or self.jobs
+                or (self.policy!='full' and len(self.index.entries)!=len(self.selected))):
             return None
-        plan=dict(self.recovery_plan,request_ids=[ids[rid] for rid in self.recovery_plan['request_ids']])
+        self.completed_step=self.step
+        # 同一预测只发送一次；最新完成 Step 在故障冻结时写入，避免每步重发整张计划。
+        version=self.recovery_plan['version']
+        if version<=self.published_plan_version:
+            return None
+        plan=dict(self.recovery_plan,version=version,backup_step=self.step,
+                  forecast_step=self.forecast_step,
+                  request_ids=[ids[rid] for rid in self.recovery_plan['request_ids']])
+        if plan.get('placement_policy')=='fixed-prefix':
+            plan['fixed_targets']={ids[rid]: worker
+                                  for rid, worker in self.recovery_plan['fixed_targets'].items()}
         self.published_plan_version=plan['version']
+        self.completed_recovery_plan=plan
         return plan
 
     @profile_phase('backup_poll')
@@ -1292,40 +1598,138 @@ class SourceKVBackup:
         """
         if self.frozen:
             return
+        self.step+=1
         begin = time.perf_counter()
         scheduler = self.transfer.scheduler
-        # GPU 原生 Hash 带 KV 组号，源选块和目标识别必须使用相同键。
-        from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
-        with self.profiler.stage('candidate_scan'):
-            active = {_key(make_block_hash_with_group_id(h,0)) for request in scheduler.requests.values()
-                      for h in request.block_hashes}
+        if self.pool_policy=='retain-active':
+            # 复用目录的增量反向索引判断存活，waiting/preempted 仍属于活跃请求。
+            # PENDING 即便已无请求引用也须等 DMA 完成，不能提前把槽位给下一次复制。
+            if self.manifest_mode=='delta':
+                self.sync_publication_requests()
+                active=self.locations
+            else:
+                active={key for request in scheduler.requests.values() for key in self.request_keys(request)}
             retired=self.index.retain(active)
+            self.retired_blocks+=len(retired)
             if retired:
+                self.prefix_rows=self.prefix_frontier=None
                 self.dirty=True
                 visible=self.mark_keys(retired)
                 if visible and self.publish_invalidations is not None:
                     self.publish_invalidations()
+            if self.policy!='full':
+                # CPU 内容不会因新队列排序而撤销。共享块可被其他活跃请求零拷贝引用。
+                selected={key:self.selected[key] for key in self.index.entries}
+                owners={}
+                for rid,request in scheduler.requests.items():
+                    positions=set()
+                    for position,key in enumerate(self.request_keys(request)):
+                        if key not in selected:
+                            if self.policy=='suffix-first':
+                                continue
+                            break
+                        positions.add(position)
+                    owners[rid]=positions
+                if owners!=self.owners:
+                    self.dirty=True
+                    self.mark_owners(owners)
+                self.selected,self.owners=selected,owners
+        plan_requests=getattr(scheduler,'group_plan_inputs',scheduler.running)
+        refresh=(self.recovery_plan is None or
+                 (plan_requests is not None and self.step-self.forecast_step>=GROUP_PLAN_REFRESH_STEPS))
+        if self.queue_config and plan_requests and refresh:
+            # 只读真正 READY 的连续前缀；PENDING、已选但未拷完的块不参与减免。
+            ready={}
+            for request in plan_requests:
+                rid=request.request_id
+                native=scheduler.requests[rid]
+                allowed=self.owners.get(rid,())
+                length=0
+                for position,key in enumerate(self.request_keys(native)):
+                    if (self.policy!='full' and position not in allowed) or self.index.ref(key) is None:
+                        break
+                    length+=16
+                ready[rid]=length
+            started=time.perf_counter()
+            if self.fixed_targets is not None:
+                # 暂时不在 running 的旧请求仍保留归属；只在请求真正退出后删除。
+                self.fixed_targets = {rid: worker for rid, worker in self.fixed_targets.items()
+                                      if rid in scheduler.requests}
+            with self.profiler.stage('backup_queue_prediction'):
+                order,groups,plan=predict_backup_queues(plan_requests,**self.queue_config,
+                    return_plan=True,ready_prefix_tokens=ready,
+                    fixed_targets=self.fixed_targets)
+            if self.fixed_targets is not None:
+                for worker, queue in plan['queues'].items():
+                    for row in queue:
+                        self.fixed_targets[plan['request_ids'][row['cohort_index']]] = worker
+            self.prediction_ms+=1000*(time.perf_counter()-started)
+            self.prediction_calls+=1
+            self.forecast_step=self.step
+            self.recovery_plan=dict(plan,version=self.prediction_calls)
+            self.prediction_cache=(None,order,groups)
+        # GPU 原生 Hash 带 KV 组号，源选块和目标识别必须使用相同键。
+        from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+        with self.profiler.stage('candidate_scan'):
+            # 后台选择策略随后必定按 selected 回收，没必要先扫描全部活跃 Hash 再回收一次。
+            if self.pool_policy!='retain-active' and (self.policy=='full' or not getattr(scheduler,'normalized_backup_candidates',False)):
+                active = set()
+                for request in scheduler.requests.values():
+                    if hasattr(request,'kv_backup_all_keys'):
+                        active.update(request.kv_backup_all_keys)
+                    else:
+                        active.update(_key(make_block_hash_with_group_id(h,0)) for h in request.block_hashes)
+                retired=self.index.retain(active)
+                self.retired_blocks+=len(retired)
+                if retired:
+                    self.dirty=True
+                    visible=self.mark_keys(retired)
+                    if visible and self.publish_invalidations is not None:
+                        self.publish_invalidations()
             blocks, keys, slots = [], [], []
-            candidates=[]
-            for request in scheduler.running:
-                request_keys=self.request_keys(request)
-                available=min(request.num_computed_tokens//16,len(request_keys))
-                for position,block in enumerate(scheduler.kv_cache_manager.get_blocks(request.request_id).blocks[0][:available]):
-                    if block.is_null or block.block_hash is None:
+            candidates = []
+            prefix_rows = None
+            equal_prefix = (self.policy == 'prefix-first'
+                            and getattr(scheduler, 'normalized_backup_candidates', False))
+            online_group = self.policy in QUEUE_BACKUP_POLICIES and hasattr(scheduler, 'group_plan_inputs')
+            if equal_prefix or online_group:
+                rows = tuple(request.kv_backup_candidates for request in scheduler.running)
+                # 进度可能只增加了几个 token，尚未产生新完整页。只有上一版已写入
+                # 全部选中槽位时，才跳过重选、回收和预留；目录仍由后台正常发布。
+                if (self.prefix_rows is not None and len(rows) == len(self.prefix_rows)
+                        and all(new is old for new, old in zip(rows, self.prefix_rows))
+                        and (not online_group or scheduler.group_plan_inputs is None)
+                        and not self.jobs and len(self.index.entries) == len(self.selected)):
+                    self.profiler.add('group_selection_reused' if online_group else 'prefix_selection_reused', 1)
+                    self.submit_ms += 1000 * (time.perf_counter() - begin)
+                    return
+                if online_group:
+                    self.prefix_rows = rows
+                else:
+                    prefix_rows = rows
+            else:
+                for request in scheduler.running:
+                    if self.policy != 'full' and hasattr(request, 'kv_backup_candidates'):
+                        candidates.extend(request.kv_backup_candidates)
                         continue
-                    key = _key(block.block_hash)
-                    if self.policy!='full':
-                        if key!=request_keys[position]:
-                            raise RuntimeError('Candidate KV hash/position mismatch')
-                        candidates.append((request.request_id,position,available,key,block))
-                        continue
-                    slot = self.index.reserve(key)
-                    if slot is not None:
-                        blocks.append(block)
-                        keys.append(key)
-                        slots.append(slot)
-        if self.policy!='full':
-            self.select_candidates(candidates,blocks,keys,slots)
+                    request_keys = self.request_keys(request)
+                    available = min(request.num_computed_tokens // 16, len(request_keys))
+                    for position, block in enumerate(scheduler.kv_cache_manager.get_blocks(request.request_id).blocks[0][:available]):
+                        if block is None or block.is_null or block.block_hash is None:
+                            continue
+                        key = _key(block.block_hash)
+                        if self.policy != 'full':
+                            if key != request_keys[position]:
+                                raise RuntimeError('Candidate KV hash/position mismatch')
+                            candidates.append((request.request_id, position, available, key, block))
+                            continue
+                        slot = self.index.reserve(key)
+                        if slot is not None:
+                            blocks.append(block)
+                            keys.append(key)
+                            slots.append(slot)
+        if self.policy != 'full':
+            self.select_candidates(candidates, blocks, keys, slots, prefix_rows=prefix_rows)
         if blocks:
             # 临时引用阻止页在 D2H 中途被释放/复用；async 下也可能影响原生淘汰顺序。
             scheduler.kv_cache_manager.block_pool.touch(blocks)
@@ -1338,40 +1742,83 @@ class SourceKVBackup:
         self.submit_ms += 1000*(time.perf_counter()-begin)
 
     @profile_phase('selection_and_eviction')
-    def select_candidates(self,candidates,blocks,keys,slots):
+    def select_candidates(self, candidates, blocks, keys, slots, prefix_rows=None):
         """按策略从 candidates 选块，更新覆盖位置并把新增拷贝追加到 blocks/keys/slots。
 
         复用槽位前先撤销旧目录；PENDING 无法回收时暂缓新增，不突破源 CPU 池预算。
         """
         self.selection_calls+=1
-        ends={}
-        for rid,position,_,_,_ in candidates:
-            ends[rid]=max(ends.get(rid,0),position+1)
-        candidates=[(rid,i,ends[rid],key,block) for rid,i,_,key,block in candidates]
-        order,groups=None,None
-        if self.policy in ('request-fifo','group-prefix-queue'):
-            # FIFO 按到达顺序排，不能受抢占造成的 running 顺序变化影响；
-            # 相同到达时间用登记顺序打破并列，不用请求编号排序。
-            requests=list(self.transfer.scheduler.requests.values())
-            requests=[r for _,r in sorted(enumerate(requests),
-                key=lambda item:(getattr(item[1],'arrival_time',0),item[0]))]
-            order=[r.request_id for r in requests]
-            if self.policy=='group-prefix-queue':
-                # 只模拟当前原生 running，包含尚无完整备份块的成员；
-                # 不使用未来故障现场、waiting 或未来请求作先验。
-                begin=time.perf_counter()
-                with self.profiler.stage('backup_queue_prediction'):
-                    order,groups,plan=predict_backup_queues(list(self.transfer.scheduler.running),
-                                                           **self.queue_config,return_plan=True)
+        if not getattr(self.transfer.scheduler,'normalized_backup_candidates',False):
+            ends={}
+            for rid,position,_,_,_ in candidates:
+                ends[rid]=max(ends.get(rid,0),position+1)
+            candidates=[(rid,i,ends[rid],key,block) for rid,i,_,key,block in candidates]
+        if prefix_rows is not None and self.pool_policy!='retain-active':
+            with self.profiler.stage('block_selection'):
+                owners = None
+                new_prefix_blocks = None
+                if self.prefix_frontier is not None and len(self.selected) == self.index.capacity:
+                    owners = reuse_full_prefix_selection(prefix_rows, self.prefix_rows,
+                        self.selected, self.owners, self.prefix_frontier)
+                elif (self.prefix_rows is not None and not self.jobs
+                        and len(self.selected) == len(self.index.entries)):
+                    extension = extend_prefix_selection(prefix_rows, self.prefix_rows,
+                        self.selected, self.owners, self.index.capacity)
+                    if extension is not None:
+                        new_prefix_blocks, owners = extension
+                        self.selected.update(new_prefix_blocks)
+                        self.profiler.add('prefix_selection_extensions', 1)
+                if owners is None:
+                    selected, owners, self.prefix_frontier = select_prefix_rows(
+                        prefix_rows, self.index.capacity, record_frontier=True)
+                    self.profiler.add('prefix_full_scans', 1)
+                else:
+                    selected = self.selected
+                    if new_prefix_blocks is None:
+                        self.profiler.add('prefix_frontier_reuses', 1)
+            self.prefix_rows = prefix_rows
+            if (selected is self.selected and not self.jobs
+                    and (new_prefix_blocks is not None or len(self.index.entries) == len(selected))):
+                # 旧槽位保持 READY。共享页新增的请求引用仍要发目录增量。
+                if owners != self.owners:
+                    self.dirty = True
+                    self.mark_owners(owners)
+                    self.owners = owners
+                if new_prefix_blocks is not None:
+                    for key, block in new_prefix_blocks.items():
+                        blocks.append(block)
+                        keys.append(key)
+                        slots.append(self.index.reserve(key))
+                    self.events.append(dict(selected=len(selected),new=len(keys),evicted=0,
+                        sample_new=keys[:2],sample_evicted=[]))
+                return
+        else:
+            scheduler = self.transfer.scheduler
+            running = scheduler.running if self.policy in QUEUE_BACKUP_POLICIES else ()
+            requests = scheduler.requests.values() if self.policy == 'request-fifo' else running
+            if prefix_rows is not None:
+                self.prefix_rows=prefix_rows
+                candidates=[row for rows in prefix_rows for row in rows]
+            result = choose_backup_blocks(candidates, self.index.capacity, self.policy,
+                requests, running, self.queue_config, getattr(self, 'prediction_cache', None), self.profiler,
+                plan_requests=(None if self.forecast_step else
+                               getattr(scheduler, 'group_plan_inputs', running)),
+                candidate_rows=self.prefix_rows if hasattr(scheduler, 'group_plan_inputs') else None,
+                selected=dict(self.selected) if self.pool_policy=='retain-active' else None,
+                owners={rid:set(positions) for rid,positions in self.owners.items()}
+                    if self.pool_policy=='retain-active' else None)
+            self.prediction_cache = result['prediction_cache']
+            if result['plan'] is not None:
                 self.prediction_calls+=1
-                self.recovery_plan=dict(plan,version=self.prediction_calls)
-                self.prediction_ms+=1000*(time.perf_counter()-begin)
-        selected,owners=select_blocks(candidates,self.index.capacity,self.policy,order,groups)
+                self.recovery_plan=dict(result['plan'],version=self.prediction_calls)
+                self.prediction_ms+=result['prediction_ms']
+            selected,owners=result['selected'],result['owners']
         if owners!=self.owners:
             self.dirty=True
-        self.mark_owners(owners)
+            self.mark_owners(owners)
         self.selected,self.owners=selected,owners
         evicted=self.index.retain(selected)
+        self.priority_evicted_blocks+=len(evicted)
         if evicted:
             self.dirty=True
             self.mark_keys(evicted)
@@ -1412,18 +1859,22 @@ class SourceKVBackup:
         fault_slots={block['cpu_slot'] for checkpoint in requests.values() for block in checkpoint['blocks']}
         self.manifest_freeze_ms=1000*(time.perf_counter()-started)
         return dict(requests=requests,signature=self.transfer.signature,epoch=getattr(self.transfer,'epoch',None),
+            recovery_plan=(dict(self.completed_recovery_plan,backup_step=self.completed_step)
+                           if self.completed_recovery_plan is not None else None),
             slot_directory=self.index.directory(),
             stats=self.stats(len(fault_slots)))
 
     def stats(self, fault_unique=None):
         """只读记录容量、READY/PENDING、累计流量和耗时，不改变故障时可用备份。"""
-        ready=sum(bool(value[1]) for value in self.index.entries.values())
+        ready=self.index.ready_count
         allocated=len(self.index.entries)
         return dict(capacity_bytes=self.transfer.size,block_bytes=self.transfer.block_bytes,
                 manifest_mode=self.manifest_mode,manifest_debug_oracle=self.debug_oracle,
                 manifest_freeze_ms=self.manifest_freeze_ms,
                 allocation_reclaim=dict(self.allocation_reclaim),
-                backup_policy=self.policy,evictions=self.index.evictions,selection_calls=self.selection_calls,
+                backup_policy=self.policy,pool_policy=self.pool_policy,
+                evictions=self.index.evictions,retired_blocks=self.retired_blocks,
+                priority_evicted_blocks=self.priority_evicted_blocks,selection_calls=self.selection_calls,
                 queue_prediction_calls=self.prediction_calls,queue_prediction_ms=self.prediction_ms,
                 replay_copy_wait_ms=self.replay_copy_wait_ms,
                 deferred_additions=self.deferred_additions,selection_events=list(self.events),
@@ -1445,3 +1896,605 @@ class SourceKVBackup:
             self.transfer.scheduler.kv_cache_manager.block_pool.free_blocks(job['blocks'])
         self.jobs.clear()
 
+
+class BackgroundKVBackup:
+    """前台登记已完成 Step，后台选块和复制；只发布真正 READY 的目录。
+
+    后台只读不可变请求快照。原生 BlockPool 的 touch/free 始终由前台执行，
+    发布锁只保护目录和 DMA 提交，不覆盖扫描、路由预测或等待 CUDA 完成。
+    """
+    def __init__(self, transfer, policy='full', manifest_mode='delta', debug_oracle=False,
+                 queue_config=None, *, ids, publish, model_executor=None, pool_policy='reselect',
+                 placement_policy='replan'):
+        self.transfer, self.ids, self.publish = transfer, ids, publish
+        self.profiler = transfer.profiler
+        self.background_profile = WallProfile(self.profiler.enabled)
+        self.pending = Queue(maxsize=1)
+        self.snapshot_ready = threading.Condition()
+        self.deferred_changes = {}
+        self.released = deque()
+        self.gate, self.stopped = threading.Lock(), threading.Event()
+        self.frozen = False
+        self.error = None
+        self.step = self.completed_step = self.processed_step = self.ready_step_candidate = 0
+        self.coalesced = 0
+        self.cancelled_snapshots = 0
+        self.operations = []
+        self.held_blocks = {}
+        self.forward_intervals, self.work_intervals = deque(maxlen=256), deque(maxlen=256)
+        self.visible, self.completed_ids, self.protected_steps = {}, set(), {}
+        self.request_states, self.key_steps = {}, {}
+        self.progress = (0, 0, 0)  # 已发布 Step、READY 字节、实际完成 D2H 字节。
+        self.active_snapshot = None
+        self.group_plan_step = 0
+        self.completed_recovery_plan = None
+        self.foreground_requests = transfer.scheduler.requests
+        pool = SimpleNamespace(touch=lambda blocks: None, free_blocks=lambda blocks: None)
+        manager = SimpleNamespace(block_pool=pool,
+            get_blocks=lambda rid: SimpleNamespace(blocks=[self.snapshot_scheduler.requests[rid].gpu_blocks]))
+        self.snapshot_scheduler = SimpleNamespace(requests={}, running=[], kv_cache_manager=manager,
+            normalized_backup_candidates=True)
+        proxy = SimpleNamespace(size=transfer.size, block_bytes=transfer.block_bytes,
+            signature=transfer.signature, epoch=transfer.epoch, registered=transfer.registered,
+            REGISTER_CHUNK=transfer.REGISTER_CHUNK, scheduler=self.snapshot_scheduler,
+            profiler=self.background_profile, copy=self._copy)
+        self.core = SourceKVBackup(proxy, policy, manifest_mode, debug_oracle, queue_config,
+                                  pool_policy, placement_policy)
+        self.core.publish_invalidations = self._publish
+        self.allocation_reclaim = self.core.allocation_reclaim
+        self.last_stats = self.core.stats()
+        self.last_profile = self.background_profile.snapshot()
+        self.model_executor = model_executor
+        self.forward_ready = self.snapshot_ready if model_executor is not None else None
+        self.foreground_idle = False
+        self.submitted_forward_step = 0
+        self.output_worker = None
+        if model_executor is not None:
+            self.original_execute_model = model_executor.execute_model
+            model_executor.execute_model = self._execute_model
+            worker = getattr(getattr(model_executor, 'driver_worker', None), 'worker', None)
+            if getattr(worker, 'use_v2_model_runner', False):
+                from vllm.v1.worker.gpu.async_utils import AsyncOutput
+                self.output_worker, self.output_type = worker, AsyncOutput
+                self.original_sample_tokens = worker.sample_tokens
+                worker.sample_tokens = self._sample_tokens
+        # CUDA 页注册和描述符构造也计入后台，不能混入前台的嵌套计时栈。
+        transfer.profiler = self.background_profile
+        self.thread = threading.Thread(target=self._run, name='kv-backup', daemon=True)
+        self.thread.start()
+
+    def _execute_model(self, *args, **kwargs):
+        result = self.original_execute_model(*args, **kwargs)
+        if self.output_worker is None:
+            self._signal_forward()
+            return result
+        scheduler_output = args[0] if args else kwargs['scheduler_output']
+        if not scheduler_output.total_num_scheduled_tokens:
+            self._signal_forward()
+        return result
+
+    def _signal_forward(self):
+        with self.forward_ready:
+            self.submitted_forward_step = self.step + 1
+            self.forward_ready.notify()
+
+    def _sample_tokens(self, *args, **kwargs):
+        output = self.original_sample_tokens(*args, **kwargs)
+        if isinstance(output, self.output_type):
+            original_get_output = output.get_output
+
+            def get_output():
+                # V2 已提交采样输出的 D2H。前台等原生 Event 时，后台再备份上一轮。
+                self._signal_forward()
+                return original_get_output()
+
+            output.get_output = get_output
+        else:
+            self._signal_forward()
+        return output
+
+    def set_foreground_idle(self, idle):
+        """由前台明确通知空闲；调度或提交慢不应被后台当成空闲。"""
+        if self.forward_ready is not None and idle != self.foreground_idle:
+            with self.forward_ready:
+                self.foreground_idle = idle
+                self.forward_ready.notify()
+
+    def _stop(self):
+        self.stopped.set()
+        with self.snapshot_ready:
+            self.snapshot_ready.notify_all()
+
+    @property
+    def jobs(self):
+        return tuple(self.core.jobs)
+
+    def _check_error(self):
+        if self.error is not None:
+            raise RuntimeError('Background KV backup failed') from self.error
+
+    def _copy(self, blocks, slots, to_cpu):
+        return self.transfer.copy(blocks, slots, to_cpu,
+            producer_event=self.active_snapshot['event'], commit_lock=self.gate, cancelled=self.stopped)
+
+    def updates(self, ids):
+        """新请求立即登记空目录，故障时即便后台没处理过它也能正确全量重算。"""
+        self._check_error()
+        with self.gate:
+            if self.frozen:
+                return []
+            updates = []
+            for rid in self.foreground_requests:
+                if rid in self.visible:
+                    continue
+                delta = dict(base_version=0, version=1, epoch=self.transfer.epoch,
+                    signature=self.transfer.signature, remove=[], add=[], start_block=0,
+                    end_block=0, unpublished_ready_blocks=0, initial=True)
+                entry = {}
+                apply_manifest_delta(entry, delta)
+                self.visible[rid] = entry
+                updates.append(dict(request_id=ids[rid], manifest_delta=delta))
+            for rid in self.visible.keys()-self.foreground_requests.keys():
+                del self.visible[rid]
+                self.protected_steps.pop(rid,None)
+            if updates:
+                self.publish(updates, profiler=self.profiler)
+        return []
+
+    def take_recovery_plan(self, ids):
+        return None  # 计划与对应目录由后台沿同一个有序通道发布。
+
+    def note_completed(self, public_id):
+        with self.gate:
+            self.completed_ids.add(public_id)
+
+    @profile_phase('backup_snapshot')
+    def submit(self):
+        """提交变更和有序的 running ID；未变化的请求、页表和保护引用继续使用。"""
+        self._check_error()
+        if self.frozen:
+            return
+        if self.released:
+            self.poll()
+        self.step += 1
+        self.updates(self.ids)
+        scheduler = self.transfer.scheduler
+        append_only_tables = (getattr(self.transfer, 'append_only_tables', None)
+                              if self.core.policy in PREFIX_BACKUP_POLICIES else None)
+        states = self.request_states
+        changes, leases = {}, []
+        retired, new_blocks = [], []
+        running = {r.request_id: r for r in scheduler.running}
+        group_policy = self.core.queue_config is not None
+        track_progress = self.core.policy != 'prefix-first' and not group_policy
+        for rid in states.keys() - scheduler.requests.keys():
+            lease = states.pop(rid).lease
+            if lease is not None and lease.users:
+                retired.append(lease)
+            changes[rid] = None
+        for rid, request in scheduler.requests.items():
+            old = states.get(rid)
+            same = old is not None and old.identity == id(request)
+            previous = old.lease if old is not None else None
+            pages = []
+            native_pages = None
+            stable_prefix = False
+            if rid in running:
+                available = min(request.num_computed_tokens // 16, (request.num_tokens - 1) // 16)
+                if available:
+                    if append_only_tables is None:
+                        pages = scheduler.kv_cache_manager.get_blocks(rid).blocks[0][:available]
+                    else:
+                        native_pages = append_only_tables.get(rid, ())
+                        stable_prefix = (same and previous is not None and previous.users
+                            and previous.native_pages is native_pages and not previous.unhashed)
+                        end = min(available, len(native_pages))
+                        pages = (previous.pages if stable_prefix and end == len(previous.pages)
+                                 else native_pages[:end])
+            # 比较页表而非只比较长度，覆盖抢占后重分配及原地替换。
+            # 列表相等走 C 层，只有新页表才遍历块并变更原生引用。
+            lease = None
+            if pages:
+                if (same and previous is not None and previous.users and previous.pages == pages
+                        and not any(pages[pos].block_hash is not None for pos in previous.unhashed)):
+                    lease = previous
+                else:
+                    # 只有前台还持有旧页表时，才可追加；在途快照继续看到自己的版本。
+                    append = (same and previous is not None and previous.users == 1
+                              and not previous.unhashed and len(pages) > len(previous.pages)
+                              and (stable_prefix or pages[:len(previous.pages)] == previous.pages))
+                    start = len(previous.pages) if append else 0
+                    pinned = previous.pinned if append else {}
+                    immutable, unhashed = [], []
+                    for pos in range(start,len(pages)):
+                        block = pages[pos]
+                        if block.is_null or block.block_hash is None:
+                            immutable.append(None)
+                            if not block.is_null:
+                                unhashed.append(pos)
+                            continue
+                        immutable.append(block)
+                        if block.block_id in pinned:
+                            continue
+                        pinned[block.block_id] = block
+                        held = self.held_blocks.get(block.block_id)
+                        if held is None:
+                            self.held_blocks[block.block_id] = [block, 1]
+                            new_blocks.append(block)
+                        else:
+                            held[1] += 1
+                    self.profiler.add('snapshot_gpu_pages_scanned', len(pages)-start)
+                    if append:
+                        lease = previous
+                        lease.pages = pages
+                        lease.blocks += tuple(immutable)
+                        lease.unhashed = unhashed
+                        lease.native_pages = native_pages
+                        self.profiler.add('snapshot_appended_leases', 1)
+                    else:
+                        lease = SimpleNamespace(pages=pages, blocks=tuple(immutable), native_pages=native_pages,
+                            pinned=pinned, unhashed=unhashed, users=1)
+            if previous is not None and previous.users and previous is not lease:
+                retired.append(previous)
+            if lease is not None:
+                lease.users += 1  # 当前状态和在途快照分别拥有一个引用。
+                leases.append(lease)
+            if (same and lease is previous
+                    and (old.num_tokens == request.num_tokens
+                         and old.num_computed_tokens == request.num_computed_tokens
+                         if track_progress else
+                         min(len(old.block_hashes), (old.num_tokens - 1) // 16)
+                         == min(len(request.block_hashes), (request.num_tokens - 1) // 16))
+                    and (lease is None or old.gpu_blocks is lease.blocks)
+                    and len(old.block_hashes) == len(request.block_hashes)):
+                # Prefix 以完整页为输入。页表和可用 Hash 边界相同，逐 token 进度留在前台。
+                continue
+            state = SimpleNamespace(identity=id(request), lease=lease,
+                request_id=rid, backup_identity=id(request),
+                prompt_token_ids=(old.prompt_token_ids if same else tuple(request.prompt_token_ids))
+                    if group_policy else (),
+                block_hashes=(old.block_hashes if same and len(old.block_hashes) == len(request.block_hashes)
+                    else tuple(request.block_hashes)),
+                num_tokens=request.num_tokens, num_computed_tokens=request.num_computed_tokens,
+                arrival_time=getattr(request, 'arrival_time', 0),
+                gpu_blocks=lease.blocks if lease is not None else ())
+            states[rid] = changes[rid] = state
+        plan_inputs = None
+        planned_step = self.group_plan_step
+        if group_policy and running and (not planned_step or self.step - planned_step >= GROUP_PLAN_REFRESH_STEPS):
+            # 只有刷新预测时才复制输出序列。页表和 READY 目录仍按每个 Step 推进。
+            plan_inputs = [SimpleNamespace(request_id=rid, backup_identity=states[rid].backup_identity,
+                prompt_token_ids=states[rid].prompt_token_ids, output_token_ids=tuple(request.output_token_ids))
+                for rid, request in running.items()]
+        if new_blocks:
+            scheduler.kv_cache_manager.block_pool.touch(new_blocks)
+            self.operations.append(['touch', [b.block_id for b in new_blocks]])
+        self.released.extend(retired)
+        event = self.transfer.torch.cuda.Event()
+        event.record()  # 后台复制只等待本步产生的 KV。
+        with self.snapshot_ready:
+            if self.deferred_changes:
+                changes = self.deferred_changes | changes
+                self.deferred_changes.clear()
+            try:
+                old_snapshot = self.pending.get_nowait()
+            except Empty:
+                pass
+            else:
+                # 丢弃旧快照的执行机会，但保留它到当前状态之间完整的变更。
+                changes = old_snapshot['changes'] | changes
+                self.released.extend(old_snapshot['leases'])
+                self.coalesced += 1
+            self.pending.put_nowait(dict(step=self.step, changes=changes, leases=leases,
+                running=tuple(running), plan_inputs=plan_inputs, event=event, preparing=False, cancelled=False))
+            self.snapshot_ready.notify()
+
+    @profile_phase('cancel_unsubmitted_snapshot')
+    def cancel_unsubmitted(self):
+        """撤回排队或等前向的快照。已开始读页和修改 CPU 目录的快照继续走原路径。"""
+        with self.snapshot_ready:
+            snapshots = []
+            active = self.active_snapshot
+            if active is not None and not active['preparing'] and not active['cancelled']:
+                snapshots.append(active)
+            try:
+                snapshots.append(self.pending.get_nowait())
+            except Empty:
+                pass
+            for snapshot in snapshots:
+                snapshot['cancelled'] = True
+                self.released.extend(snapshot['leases'])
+                snapshot['leases'] = []
+                # 保留请求增删等变化。下一轮重新读取现有 GPU 页，最新变化覆盖旧页表。
+                self.deferred_changes.update(snapshot['changes'])
+            if snapshots:
+                self.cancelled_snapshots += len(snapshots)
+                self.snapshot_ready.notify()
+
+    def _prepare(self, snapshot):
+        """后台只更新发生变化的请求，已有候选表直接沿用。"""
+        from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+        requests = self.snapshot_scheduler.requests
+        uses_prefix = self.core.policy in PREFIX_BACKUP_POLICIES
+        for rid, state in snapshot['changes'].items():
+            if state is None:
+                requests.pop(rid, None)
+                continue
+            previous = requests.get(rid)
+            same = previous is not None and previous.backup_identity == state.backup_identity
+            request = SimpleNamespace(**vars(state))
+            keys = previous.kv_backup_all_keys if same else ()
+            if len(keys) > len(request.block_hashes):
+                keys = ()
+            keys += tuple(_key(make_block_hash_with_group_id(h, 0))
+                          for h in request.block_hashes[len(keys):])
+            request.kv_backup_all_keys = keys
+            key_count = min(len(keys), (request.num_tokens - 1) // 16)
+            request.kv_backup_keys = (previous.kv_backup_keys if same
+                and len(previous.kv_backup_keys) == key_count else keys[:key_count])
+            if same and previous.gpu_blocks is request.gpu_blocks:
+                request.kv_backup_candidates = previous.kv_backup_candidates
+            else:
+                # 前缀策略只看位置和 Hash。只有后缀选块才用候选的尾端位置排名。
+                start = 0
+                rows = []
+                blocks = request.gpu_blocks
+                old_blocks = previous.gpu_blocks if uses_prefix and same else ()
+                if old_blocks and blocks[:len(old_blocks)] == old_blocks:
+                    start = len(old_blocks)
+                    rows = list(previous.kv_backup_candidates)
+                reused = len(rows)
+                for position in range(start, len(blocks)):
+                    block = blocks[position]
+                    if block is None:
+                        continue
+                    key = _key(block.block_hash)
+                    if key != request.kv_backup_keys[position]:
+                        raise RuntimeError('Snapshot KV hash/position mismatch')
+                    rows.append((rid, position, 0, key, block) if uses_prefix
+                                else (position, key, block))
+                if uses_prefix:
+                    request.kv_backup_candidates = tuple(rows)
+                else:
+                    end = rows[-1][0] + 1 if rows else 0
+                    request.kv_backup_candidates = tuple((rid, i, end, key, block) for i, key, block in rows)
+                self.background_profile.add('backup_candidate_rows_built', len(rows)-reused)
+            requests[rid] = request
+            if rid not in self.core.published:
+                # 前台已经发布空目录 v1，后台从同一版本继续。
+                self.core.published[rid] = dict(request=request, keys=[], ready={},
+                    start_block=0, end_block=0, unpublished_ready_blocks=0, version=1)
+                self.core.versions[rid] = 1
+        self.snapshot_scheduler.running = [requests[rid] for rid in snapshot['running']]
+        self.core.step=snapshot['step']-1
+        if self.core.queue_config is not None:
+            plan_inputs = snapshot['plan_inputs']
+            step = snapshot['step']
+            if plan_inputs and (not self.group_plan_step or step - self.group_plan_step >= GROUP_PLAN_REFRESH_STEPS):
+                self.group_plan_step = step
+                self.snapshot_scheduler.group_plan_inputs = plan_inputs
+            else:
+                self.snapshot_scheduler.group_plan_inputs = None
+
+    def _publish(self):
+        updates = self.core.updates(self.ids)
+        # 选块中途也会发布失效目录；此时新 Step 还没提交完，不能顺带推进计划。
+        prepared = self.core.step<=self.processed_step
+        plan = self.core.take_recovery_plan(self.ids) if prepared else None
+        stats, profile = self.core.stats(), self.background_profile.snapshot()
+        with self.gate:
+            if self.stopped.is_set():
+                return
+            reverse_ids={self.ids[rid]:rid for rid in self.snapshot_scheduler.requests}
+            updates = [u for u in updates if u['request_id'] not in self.completed_ids
+                       and reverse_ids[u['request_id']] in self.visible]
+            if updates or plan is not None:
+                self.publish(updates, recovery_plan=plan, profiler=self.background_profile)
+            if plan is not None:
+                self.completed_recovery_plan=plan
+            for update in updates:
+                rid = reverse_ids[update['request_id']]
+                if 'manifest_delta' in update:
+                    apply_manifest_delta(self.visible[rid], update['manifest_delta'])
+                else:
+                    # legacy 模式保留旧接口；故障读取仍统一为位置目录。
+                    value = update
+                    self.visible[rid] = dict(value,
+                        blocks_by_position={b['logical_block']: b for b in value['blocks']})
+            self.last_stats, self.last_profile = stats, profile
+            # 选中的 KV 完全没变时，不需要重复 D2H；这一版保护仍然已经完成。
+            complete=(prepared and not self.core.jobs and (self.core.policy=='full'
+                      or len(self.core.index.entries)==len(self.core.selected)))
+            if complete:
+                self.completed_step=max(self.completed_step,self.processed_step)
+                for rid in self.snapshot_scheduler.requests:
+                    if rid in self.visible and self.visible[rid]['blocks_by_position']:
+                        self.protected_steps[rid]=self.processed_step
+            self.progress = (self.completed_step, stats['ready_unique_bytes'], stats['completed_store_bytes'])
+
+    def _run(self):
+        device = self.transfer.views[0].device if self.transfer.views else None
+        context = self.transfer.torch.cuda.device(device) if device is not None else nullcontext()
+        try:
+            with context:
+                while not self.stopped.is_set():
+                    if self.core.jobs and not self.core.jobs[0]['end'].query():
+                        # 未完成时只查询 Event，不每毫秒重扫备份池做一次 retain。
+                        self.stopped.wait(.001)
+                        continue
+                    before = tuple(self.core.jobs)
+                    if before:
+                        self.core.poll()
+                        for job in before:
+                            self.released.extend(job['leases'])
+                    remaining = {id(j) for j in self.core.jobs}
+                    finished = [j['snapshot_step'] for j in before if id(j) not in remaining]
+                    if finished:
+                        self.ready_step_candidate = max(self.ready_step_candidate, max(finished))
+                        self._publish()
+                    with self.snapshot_ready:
+                        self.snapshot_ready.wait_for(
+                            lambda: self.stopped.is_set() or not self.pending.empty(), timeout=.01)
+                        if self.stopped.is_set() or self.pending.empty():
+                            continue
+                        snapshot = self.active_snapshot = self.pending.get_nowait()
+                    before = {id(j) for j in self.core.jobs}
+                    started=time.perf_counter()
+                    try:
+                        if self.forward_ready is not None:
+                            with self.forward_ready, self.background_profile.stage('wait_for_model_submission'):
+                                if (self.submitted_forward_step <= snapshot['step']
+                                        and not self.foreground_idle
+                                        and not self.stopped.is_set() and not snapshot['cancelled']):
+                                    self.background_profile.add('forward_priority_waits', 1)
+                                    self.forward_ready.wait_for(
+                                        lambda: (self.stopped.is_set() or snapshot['cancelled']
+                                                 or self.foreground_idle
+                                                 or self.submitted_forward_step > snapshot['step']))
+                        with self.snapshot_ready:
+                            if self.stopped.is_set() or snapshot['cancelled']:
+                                continue
+                            # 与前台撤回互斥：从读页、修改目录开始就不能再提前放掉引用。
+                            snapshot['preparing'] = True
+                        with self.background_profile.stage('snapshot_prepare'):
+                            self._prepare(snapshot)
+                        self.core.submit()
+                    finally:
+                        new_jobs = [j for j in self.core.jobs if id(j) not in before]
+                        for job in new_jobs:
+                            job['leases'] = snapshot['leases']
+                            job['snapshot_step'] = snapshot['step']
+                            for key in job['keys']:
+                                slot = self.core.index.entries[key][0]
+                                self.key_steps[key,self.core.index.generations[slot]] = snapshot['step']
+                        # 一份快照最多提交一批 DMA；该批完成前保留其页表引用。
+                        with self.snapshot_ready:
+                            if not new_jobs:
+                                self.released.extend(snapshot['leases'])
+                            self.active_snapshot = None
+                        self.work_intervals.append((snapshot['step'],started,time.perf_counter()))
+                    self.processed_step = snapshot['step']
+                    self._publish()
+        except CancelledError:
+            if not self.stopped.is_set():
+                self.error = CancelledError('Unexpected background cancellation')
+        except BaseException as error:
+            self.error = error
+
+    @profile_phase('backup_poll')
+    def poll(self, reclaim_idle=False, keep_running=False):
+        """非阻塞归还页引用；分配失败时也放掉只有前台缓存持有的引用。"""
+        retired = []
+        while self.released:
+            lease = self.released.popleft()
+            lease.users -= 1
+            if not lease.users:
+                retired.append(lease)
+        if reclaim_idle:
+            for rid, state in self.request_states.items():
+                lease = state.lease
+                if lease is not None and lease.users == 1:
+                    if keep_running:
+                        request = self.foreground_requests.get(rid)
+                        if request is not None and request.status.name == 'RUNNING':
+                            # WAITING 分配失败时，正常 running 自己还持有这些页。
+                            continue
+                    # 后台没有待执行快照或 DMA 持有这份页表，允许原生 Scheduler 回收。
+                    lease.users = 0
+                    retired.append(lease)
+        blocks = []
+        for lease in retired:
+            for block in lease.pinned.values():
+                held = self.held_blocks[block.block_id]
+                held[1] -= 1
+                if not held[1]:
+                    blocks.append(block)
+                    del self.held_blocks[block.block_id]
+        if blocks:
+            self.transfer.scheduler.kv_cache_manager.block_pool.free_blocks(blocks)
+            self.operations.append(['free', [b.block_id for b in blocks]])
+        self._check_error()
+
+    def take_operations(self):
+        operations, self.operations = self.operations, []
+        return operations
+
+    def freeze(self, request_ids):
+        """立即关闭发布和新 DMA，只取故障前已发布目录；不等待后台追平。"""
+        self._stop()
+        self._check_error()
+        with self.gate:
+            self.frozen = True
+            requests = {}
+            for rid in request_ids:
+                entry = self.visible[rid]
+                value = materialize_manifest(entry)
+                refs = value['blocks']
+                copied_step = max((self.key_steps.get((b['block_key'],b['generation']), 0)
+                                   for b in refs), default=0)
+                backed_step=self.protected_steps.get(rid,0) if refs else 0
+                request = self.foreground_requests[rid]
+                value.update(backup_snapshot_step=backed_step or None, recovery_target_step=self.step,
+                    last_kv_copy_snapshot_step=copied_step or None,
+                    backup_lag_steps=self.step-backed_step if backed_step else None,
+                    source_computed_tokens=request.num_computed_tokens,
+                    missing_computed_tokens=max(0, request.num_computed_tokens-len(refs)*16))
+                requests[rid] = value
+            directory = {str(b['cpu_slot']): {k:b[k] for k in ('cpu_slot','generation','block_key')}
+                         for value in requests.values() for b in value['blocks']}
+            return dict(requests=requests, signature=self.transfer.signature,
+                recovery_plan=(dict(self.completed_recovery_plan,backup_step=self.completed_step)
+                               if self.completed_recovery_plan is not None else None),
+                epoch=self.transfer.epoch, slot_directory=directory,
+                stats=self.stats(len(directory)))
+
+    def stats(self, fault_unique=None):
+        return dict(self.last_stats, background_backup=True, source_step=self.step,
+            stats_scope='last_publication',background_work_inflight=self.active_snapshot is not None,
+            processed_snapshot_step=self.processed_step, completed_backup_step=self.completed_step,
+            last_d2h_source_step=self.ready_step_candidate,
+            completed_backup_lag_steps=self.step-self.completed_step if self.completed_step else None,
+            coalesced_snapshots=self.coalesced, cancelled_snapshots=self.cancelled_snapshots,
+            background_profile=self.last_profile,
+            selection_process=False,
+            held_gpu_blocks=len(self.held_blocks),
+            foreground_intervals=list(self.forward_intervals),background_intervals=list(self.work_intervals),
+            fault_running_ready_unique_blocks=fault_unique,
+            allocation_reclaim=dict(self.allocation_reclaim))
+
+    def close(self):
+        """退出才等待后台与 DMA 清理；冻结目录不会因此增加可用块。"""
+        self._stop()
+        self.thread.join()
+        if self.model_executor is not None:
+            self.model_executor.execute_model = self.original_execute_model
+        if self.output_worker is not None:
+            self.output_worker.sample_tokens = self.original_sample_tokens
+        jobs = tuple(self.core.jobs)
+        self.core.close()
+        for job in jobs:
+            self.released.extend(job['leases'])
+        self.released.extend(s.lease for s in self.request_states.values()
+            if s.lease is not None and s.lease.users)
+        self.request_states.clear()
+        while True:
+            try:
+                self.released.extend(self.pending.get_nowait()['leases'])
+            except Empty:
+                break
+        self.poll()
+
+
+
+def collect_actual_full(scheduler, ids, block_bytes):
+    """在故障屏障读取真实GPU块表，按Hash去重；不依赖任何备份策略的READY量。"""
+    unique, records = set(), []
+    for request in scheduler.running:
+        limit = min(request.num_computed_tokens // 16, (request.num_tokens - 1) // 16)
+        blocks = scheduler.kv_cache_manager.get_blocks(request.request_id).blocks[0][:limit]
+        if len(blocks) != limit or any(b is None or b.is_null or b.block_hash is None for b in blocks):
+            raise RuntimeError('Full calibration encountered an unmaterialized complete KV block')
+        unique.update(_key(b.block_hash) for b in blocks)
+        records.append(dict(request_id=ids[request.request_id], computed_tokens=request.num_computed_tokens,
+                            complete_blocks=len(blocks)))
+    return dict(blocks=len(unique), block_bytes=block_bytes, requests=records)

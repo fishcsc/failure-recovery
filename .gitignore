@@ -1,8 +1,19 @@
-# Sync only the active failure-recovery runtime and its shared dependencies.
-*
-!/.gitignore
-!/failure_recovery/
-!/failure_recovery/*.py
-!/workload.py
-!/metrics.py
 __pycache__/
+*.py[cod]
+.venv/
+config.env
+runs/
+results/
+backups/
+*.log
+data/SQuALITY/
+data/qwen_traceB_blksz_16.jsonl
+data/toolagent_trace.jsonl
+data/*.gz
+models/
+*.so
+*.safetensors
+.env
+environment/before-lmcache.txt
+environment/target-lmcache-constraints.txt
+.deps/

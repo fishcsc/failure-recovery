@@ -10,16 +10,21 @@ from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
 import hashlib
 import json
+import marshal
 import os
 from pathlib import Path
 import signal
+import threading
 import time
 import traceback
 
 from workload import SEED, make_prompt, request_prompt, workload_identity
 from metrics import StabilityGate, latency_summary, running_snapshot
 
-from .cpu_kv import KVTransfer, SourceKVBackup, WallProfile, profile_phase
+from .cpu_kv import (
+    PREFIX_BACKUP_POLICIES, QUEUE_BACKUP_POLICIES, BackgroundKVBackup, KVTransfer,
+    SourceKVBackup, WallProfile, profile_phase,
+)
 from .report import compact_record, metric_summary, update_latency
 
 
@@ -35,21 +40,43 @@ class ReplayContext:
     cpu_handle: object = None
     inference_only: bool = False  # 各备份策略独立产生自己的 DMA 和槽位状态。
     diagnostics_directory: str = None
+    gpu_blocks: tuple = None  # 在线测速也可以沿用历史的 GPU KV 容量。
+    source_pool_registered: object = None
+    fault_only: bool = False
+    source_fault_progress: dict = None  # 只在故障点核对源 running 的已计算、已生成 token 数。
+    decode_progress_tolerance: int = 0
 
 
 class PrefailureReplay:
-    """逐 Step 记录/校验真实推理，保证轮内故障队列和生成进度可比。
+    """记录及回放真实推理。可逐 Step 校验，或只在故障点核对源 running。
 
     回放仍执行模型前向；inference_only 不重用其他策略的 CPU 备份操作或字节。
     """
+    FULL_SIGNATURE_FORMAT = 'native-marshal-v2'
+    SIGNATURE_FORMAT = 'native-delta-v3'
+
     def __init__(self, context, worker):
         self.mode = context.mode
         self.inference_only, self.worker = context.inference_only, worker
+        self.source_fault_progress = context.source_fault_progress
+        self.fault_only = context.fault_only
+        self.decode_progress_tolerance = context.decode_progress_tolerance
+        if self.fault_only and (self.mode != 'replay' or not self.inference_only):
+            raise ValueError('Source fault-point verification requires inference-only replay')
         self.path = Path(context.directory)/f'worker_{worker}.json' if self.mode else None
         self.data = json.loads(self.path.read_text()) if self.mode=='replay' else dict(steps=[])
         if self.mode=='replay' and self.data.get('inference_only',False)!=self.inference_only:
             raise ValueError('Inference-only and legacy CPU-operation replay files cannot be mixed')
+        self.signature_format = (self.data.get('signature_format') if self.mode == 'replay'
+                                 else self.SIGNATURE_FORMAT)
+        if self.signature_format not in (None, self.FULL_SIGNATURE_FORMAT, self.SIGNATURE_FORMAT):
+            raise ValueError(f'Unknown replay signature format: {self.signature_format}')
+        self.legacy_signature = self.mode == 'replay' and self.signature_format is None and not self.fault_only
+        if self.mode == 'record':
+            self.data['signature_format'] = self.signature_format
+        self.output_lengths = {}
         self.index = 0
+        self.forward_count = 0
         self.details=[]
         self.divergence=None
         detail_path=(Path(context.diagnostics_directory)/f'worker_{worker}_steps.json'
@@ -65,16 +92,41 @@ class PrefailureReplay:
             return self.data['steps'][self.index]
         return None
 
-    def step(self, cursor, begin, end, batches, outputs, cpu_ops=None, diagnostic=None):
-        """每次真实前向后校验提交游标、调度 token 数和完整输出签名。
+    def step(self, cursor, begin, end, batches, outputs, cpu_ops=None, diagnostic=None,
+             native_schedule=None):
+        """每次真实前向后校验提交游标、调度 token 数和本步输出。
 
-        记录模式追加参考步骤；回放模式遇到首个差异立即报错，不反复尝试到一致。
+        新格式逐步核对增量，完成时核对完整输出，故障边界由 finish 核对未完成请求。
         """
         if not self.mode:
             return
-        signature = self.digest([
-            [[r['request_id'],r['scheduled_tokens']] for b in batches for r in b['scheduled_requests']],
-            [[r.request_id,r.finished,list(r.outputs[0].token_ids) if r.outputs else []] for r in outputs]])
+        scheduled = (native_schedule if native_schedule is not None else
+                     [[r['request_id'], r['scheduled_tokens']]
+                      for b in batches for r in b['scheduled_requests']])
+        incremental = self.signature_format == self.SIGNATURE_FORMAT
+        generated = []
+        for result in outputs:
+            rid = result.request_id
+            tokens = result.outputs[0].token_ids if result.outputs else []
+            if type(tokens) is not list:
+                tokens = list(tokens)
+            if incremental:
+                previous = self.output_lengths.get(rid, 0)
+                size = len(tokens)
+                if size < previous:
+                    raise RuntimeError(f'Output token history shrank at forward {self.index}: {rid}')
+                # 实验关闭 detokenize，vLLM 只向累计列表追加 token。复用同一份输出，
+                # 防止为校验改变 TTFT、备份增量或恢复所依赖的 CUMULATIVE 接口。
+                generated.append([rid, result.finished, size,
+                                  tokens if result.finished else tokens[previous:]])
+            else:
+                generated.append([rid, result.finished, tokens])
+        if self.legacy_signature:
+            # 旧日志按 running 的顺序和 JSON 字节签名，仍使用原来的完整批次路径。
+            signature = self.digest([scheduled, generated])
+        else:
+            # 格式 2 不记录对象引用，同样的数据即使对象身份不同也得到同样的签名。
+            signature = hashlib.sha256(marshal.dumps([scheduled, generated], 2)).hexdigest()
         row = dict(cursor=cursor,start_s=begin,end_s=end,signature=signature)
         if diagnostic is not None:
             detail=dict(step=self.index,cursor=cursor,signature=signature,
@@ -95,6 +147,12 @@ class PrefailureReplay:
                     if self.reference_details is not None and self.index<len(self.reference_details) else None))
             raise RuntimeError(f'Strict pre-failure replay diverged at forward {self.index} on worker {self.worker}; '
                                f"cursor actual={cursor}, expected={self.next_step()['cursor']}")
+        if incremental:
+            for rid, finished, size, _ in generated:
+                if finished:
+                    self.output_lengths.pop(rid, None)
+                else:
+                    self.output_lengths[rid] = size
         self.index += 1
 
     @staticmethod
@@ -112,6 +170,57 @@ class PrefailureReplay:
         """
         if not self.mode:
             return {}
+        if self.fault_only:
+            report = dict(prefailure_steps=self.forward_count,
+                          prefailure_verified=False, prefailure_validation='not-checked')
+            if self.worker != 0:
+                return report
+            expected = self.source_fault_progress
+            if expected is None:
+                # 旧日记只存现场摘要。重建供对照使用的参考进度时，在故障点验证摘要。
+                signature = self.digest(self.native_state(scheduler, ids, cursor))
+                if signature != self.data['state_signature']:
+                    self.divergence = dict(kind='source_reference', worker=self.worker,
+                                           expected=self.data['state_signature'], actual=signature)
+                    raise RuntimeError('Could not reconstruct the archived source fault snapshot')
+                return dict(report, prefailure_verified=True, prefailure_validation='source-reference',
+                            prefailure_state_signature=signature)
+            requests = {ids[r.request_id]: r for r in scheduler.running}
+            actual = {rid: [r.num_computed_tokens, len(r.output_token_ids)] for rid, r in requests.items()}
+            missing = sorted(expected.keys() - actual.keys())
+            extra = sorted(actual.keys() - expected.keys())
+            changed, rejected = {}, {}
+            max_computed_delta = max_generated_delta = 0
+            for rid in sorted(expected.keys() & actual.keys()):
+                before, after = expected[rid], actual[rid]
+                if before == after:
+                    continue
+                computed_delta = abs(after[0] - before[0])
+                generated_delta = abs(after[1] - before[1])
+                max_computed_delta = max(max_computed_delta, computed_delta)
+                max_generated_delta = max(max_generated_delta, generated_delta)
+                changed[rid] = [before, after]
+                # 两边都进入 Decode 后，单步通常只有一个新 token。Prefill 仍需精确匹配。
+                if not (self.decode_progress_tolerance
+                        and max(computed_delta, generated_delta) <= self.decode_progress_tolerance
+                        and min(before[0], after[0]) >= requests[rid].num_prompt_tokens
+                        and min(before[1], after[1]) > 0):
+                    rejected[rid] = changed[rid]
+            if missing or extra or rejected:
+                self.divergence = dict(kind='source_fault_progress', worker=self.worker,
+                                       missing=missing, extra=extra, changed=changed, rejected=rejected)
+                raise RuntimeError(
+                    f'Source fault-point mismatch: running expected={len(expected)}, actual={len(actual)}; '
+                    f'missing={len(missing)} {missing[:3]}, extra={len(extra)} {extra[:3]}, '
+                    f'progress changed={len(changed)}, rejected={len(rejected)}, '
+                    f'max token delta computed/generated={max_computed_delta}/{max_generated_delta}; '
+                    f'{list(rejected.items())[:3]} (expected/actual [computed, generated])')
+            report.update(prefailure_verified=True, prefailure_validation='source-running-progress',
+                          prefailure_state_signature=self.digest(actual),
+                          prefailure_progress=dict(changed_requests=len(changed), changed=changed,
+                                                   max_computed_delta=max_computed_delta,
+                                                   max_generated_delta=max_generated_delta))
+            return report
         state = self.native_state(scheduler,ids,cursor)
         signature = self.digest(state)
         cache_signature = None
@@ -177,6 +286,8 @@ def recovery_input(checkpoint, mode):
 
 def promote_recoveries(scheduler, recovery_order):
     """仅把仍在等待的恢复请求按 recovery_order 提到队首，不移动 running。"""
+    if not recovery_order:
+        return
     rank = {rid: i for i, rid in enumerate(recovery_order)}
     for queue in (scheduler.waiting, scheduler.skipped_waiting):
         selected = sorted((r for r in queue if r.request_id in rank),
@@ -187,12 +298,15 @@ def promote_recoveries(scheduler, recovery_order):
             queue.prepend_request(request)
 
 
-def recovery_queue(scheduler, recovery_order, fallback, transfer=None, deferred=None):
+def recovery_queue(scheduler, recovery_order, fallback, transfer=None, deferred=None, fill=True):
     """为原生 Scheduler 选择优先队列，并临时绕过等待后缀拼接的队首。
 
-    返回 waiting/skipped_waiting 中的一个队列；deferred 保存本轮移出的请求，稍后必须放回。
+    fill=False 保留原生队首零 token 即停止扫描，用于小批次对照；不改变加载或拼接。
+    deferred 保存本轮移出的请求，稍后必须放回。
     """
-    if transfer is not None and transfer.pending and deferred is not None:
+    if not recovery_order and transfer is None:
+        return fallback()
+    if fill and transfer is not None and transfer.pending and deferred is not None:
         for queue in (scheduler.skipped_waiting,scheduler.waiting):
             while (queue and len(scheduler.waiting)+len(scheduler.skipped_waiting)>1
                    and transfer.waiting_for_join(queue.peek_request())):
@@ -211,10 +325,10 @@ def recovery_queue(scheduler, recovery_order, fallback, transfer=None, deferred=
         request=queue.peek_request()
         if not transfer.waiting_for_join(request):
             transfer.load_demand(request,inside_schedule=True)
-        if (transfer.waiting_for_join(request)
+        if (fill and transfer.waiting_for_join(request)
                 and len(scheduler.waiting)+len(scheduler.skipped_waiting)>1):
             deferred.append((queue,queue.pop_request()))
-            return recovery_queue(scheduler,recovery_order,fallback,transfer,deferred)
+            return recovery_queue(scheduler,recovery_order,fallback,transfer,deferred,fill)
     return queue
 
 
@@ -251,6 +365,22 @@ def engine_session(args, worker, context, warmup_token):
 
     saved = (json.loads((Path(context.directory)/f'worker_{worker}.json').read_text())
              if context.mode == 'replay' else {})
+    lmcache_bytes = getattr(args, 'lmcache_cpu_bytes', 0) if worker == 0 else 0
+    kv_transfer_config = None
+    if lmcache_bytes:
+        from vllm.config.kv_transfer import KVTransferConfig
+
+        # 正常推理的 LMCache 与故障检查点独立，只有故障源分配 LMCache CPU 空间。
+        kv_transfer_config = KVTransferConfig(
+            kv_connector='LMCacheConnectorV1', kv_role='kv_both',
+            kv_connector_extra_config={
+                'lmcache.local_cpu': True,
+                'lmcache.max_local_cpu_size': lmcache_bytes / (1024**3),
+                'lmcache.chunk_size': 256,
+                'lmcache.save_unfull_chunk': False,
+                'lmcache.enable_async_loading': False,
+            },
+        )
     engine = LLMEngine.from_engine_args(EngineArgs(
         model=args.model, dtype=args.dtype, tensor_parallel_size=1,
         max_model_len=args.max_model_len, max_num_seqs=args.max_num_seqs,
@@ -258,28 +388,68 @@ def engine_session(args, worker, context, warmup_token):
         gpu_memory_utilization=args.gpu_memory_utilization,
         block_size=16, enable_prefix_caching=True, enable_chunked_prefill=True,
         async_scheduling=False, scheduling_policy='fcfs', enforce_eager=args.eager,
-        seed=SEED, num_gpu_blocks_override=saved.get('kv_blocks'),
-        kv_transfer_config=None), enable_multiprocessing=False)
+        seed=SEED, num_gpu_blocks_override=(context.gpu_blocks[worker] if context.gpu_blocks
+                                            else saved.get('kv_blocks')),
+        kv_transfer_config=kv_transfer_config), enable_multiprocessing=False)
     try:
+        if lmcache_bytes:
+            from lmcache.v1.gpu_connector.gpu_connectors import device_ops, lmcache_native
+
+            original_transfer = device_ops.multi_layer_kv_transfer
+
+            def transfer_packed_kv(buffer, pointers, slots, device, page_size, direction, layout, **kwargs):
+                # LMCache 0.5.6 按两平面分配缓冲。本地 vLLM 的融合布局让复制核按
+                # 单平面读写完整 K/V。两边使用同一视图，字节数和传输流保持一致。
+                if layout == lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_CS and buffer.shape[0] == 2:
+                    _, layers, tokens, width = buffer.shape
+                    buffer = buffer.view(1, layers, tokens, 2*width)
+                return original_transfer(buffer, pointers, slots, device, page_size, direction, layout, **kwargs)
+
+            device_ops.multi_layer_kv_transfer = transfer_packed_kv
         length = min(128, max(1, args.max_model_len//2))
         engine.add_request('__initialization__', {'prompt_token_ids': [warmup_token]*length},
             SamplingParams(temperature=0, max_tokens=min(8, args.max_model_len-length),
                            ignore_eos=True, detokenize=False))
         while engine.has_unfinished_requests():
             engine.step()
-        if not engine.engine_core.reset_prefix_cache(reset_connector=True):
+        # 初始化 prompt 短于 LMCache 的存储粒度，结束时只需清理 GPU APC。
+        if not engine.engine_core.reset_prefix_cache(reset_connector=not lmcache_bytes):
             raise RuntimeError('Failed to clear initialization prefix cache')
         yield engine
     finally:
         engine.engine_core.shutdown()
 
 
-def worker_main(worker, gpu, args, requests, arrivals, output, connection, context):
+def measure_normal_steps(engine, start):
+    """记录每步真实起点和新输出数，原生与备份对照共用。"""
+    step = engine.step
+    samples, previous = [], {}
+
+    def instrumented_step():
+        begin = time.perf_counter() - start
+        outputs = step()
+        added = 0
+        for result in outputs:
+            tokens = len(result.outputs[0].token_ids) if result.outputs else 0
+            added += tokens - previous.get(result.request_id, 0)
+            if result.finished:
+                previous.pop(result.request_id, None)
+            else:
+                previous[result.request_id] = tokens
+        samples.append((begin, time.perf_counter() - start, added))
+        return outputs
+
+    engine.step = instrumented_step
+    return samples
+
+
+def worker_main(worker, gpu, args, requests, arrivals, output, connection, context, native_runner=None):
     """子进程入口：绑定物理 GPU、准备 token、创建引擎并运行 FailureRunner。
 
     通过 connection 向父进程发送 ready、现场和结果；异常也通过同一管道上报。
     """
-    log = open(os.devnull, 'w', buffering=1)
+    log_path = getattr(args, 'lmcache_source_log', os.devnull) if worker == 0 else os.devnull
+    log = open(log_path, 'w', buffering=1)
     os.dup2(log.fileno(), 1)
     os.dup2(log.fileno(), 2)
     original_print = builtins.print
@@ -287,7 +457,6 @@ def worker_main(worker, gpu, args, requests, arrivals, output, connection, conte
         if values and isinstance(values[0], str) and values[0].startswith('[SCHED_TRACE]'):
             return
         return original_print(*values, **kwargs)
-    builtins.print = quiet_print
     os.environ.update(CUDA_VISIBLE_DEVICES=str(gpu), CUDA_DEVICE_ORDER='PCI_BUS_ID',
         VLLM_ENABLE_V1_MULTIPROCESSING='0', VLLM_USE_FLASHINFER_SAMPLER='0',
         VLLM_NO_USAGE_STATS='1', VLLM_LOGGING_LEVEL='ERROR',
@@ -302,6 +471,10 @@ def worker_main(worker, gpu, args, requests, arrivals, output, connection, conte
     try:
         from transformers import AutoTokenizer
         import torch
+        from vllm.v1.core.sched import scheduler as scheduler_module
+
+        # 只过滤本地 Scheduler 的逐 Step 输出。保留 builtins.print 给 JIT 导入解析。
+        scheduler_module.print = quiet_print
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
         specials = set(tokenizer.all_special_ids)
         allowed = tuple(i for i in range(min(tokenizer.vocab_size,
@@ -321,16 +494,53 @@ def worker_main(worker, gpu, args, requests, arrivals, output, connection, conte
             **workload_identity(requests, arrivals))
         with engine_session(args, worker, context, warmup_token) as engine:
             scheduler = engine.engine_core.engine_core.scheduler
-            connection.send(dict(kind='ready', worker=worker, gpu=gpu,
-                dtype=str(engine.model_config.dtype), identity=identity,
-                cpu_cache_gb=0., kv_transfer_config=None,
-                kv_blocks=scheduler.kv_cache_config.num_blocks))
-            command = connection.recv()
-            if command is not None:
-                time.sleep(max(0., command['start']-time.perf_counter()))
-                summary = FailureRunner(engine, scheduler, requests, arrivals, args,
-                    worker, gpu, output, connection, command['start'], context).run()
-                connection.send(dict(kind='result', **summary))
+            transfer = None
+            registration_s = 0.
+            try:
+                if (native_runner is None and worker == 0 and args.cpu_kv_backup_gb
+                        and args.backup_policy in PREFIX_BACKUP_POLICIES
+                        and args.replay_backup_mode == 'async'
+                        and (not context.mode or context.inference_only)):
+                    registered_at = time.perf_counter()
+                    transfer = KVTransfer(engine, scheduler, context.cpu_handle)
+                    transfer.register_pool()
+                    registration_s = time.perf_counter() - registered_at
+                    if context.source_pool_registered is not None:
+                        context.source_pool_registered.set()
+                elif worker != 0 and context.source_pool_registered is not None:
+                    # 先由源实例触碰共享页，维持正常推理时 D2H 的内存布局。
+                    if not context.source_pool_registered.wait(args.startup_timeout):
+                        raise TimeoutError('Source CPU KV pool registration timed out')
+                    registered_at = time.perf_counter()
+                    transfer = KVTransfer(engine, scheduler, context.cpu_handle)
+                    transfer.register_pool()
+                    registration_s = time.perf_counter() - registered_at
+                connection.send(dict(kind='ready', worker=worker, gpu=gpu,
+                    dtype=str(engine.model_config.dtype), identity=identity,
+                    cpu_cache_gb=0., kv_transfer_config=None,
+                    cpu_pool_registration_s=registration_s,
+                    kv_blocks=scheduler.kv_cache_config.num_blocks))
+                command = connection.recv()
+                if command is not None:
+                    time.sleep(max(0., command['start']-time.perf_counter()))
+                    samples = (measure_normal_steps(engine, command['start'])
+                               if getattr(args, 'measure_normal_steps', False) else None)
+                    if native_runner is None:
+                        runner = FailureRunner(engine, scheduler, requests, arrivals, args,
+                            worker, gpu, output, connection, command['start'], context)
+                        runner.normal_step_samples = samples
+                        runner.cpu_transfer = transfer
+                        transfer = None  # run() 负责在关闭引擎之前释放注册页。
+                        summary = runner.run()
+                    else:
+                        summary = native_runner(engine, requests, arrivals, args, command['start'])
+                        summary.update(worker=worker, gpu=gpu)
+                        if samples is not None:
+                            summary['normal_step_samples'] = samples
+                    connection.send(dict(kind='result', **summary))
+            finally:
+                if transfer is not None:
+                    transfer.close()
     except BaseException:
         try:
             connection.send(dict(kind='error', worker=worker, gpu=gpu,
@@ -360,13 +570,18 @@ class FailureRunner:
         self.gpu = gpu
         self.output = output
         self.connection = connection
+        self.metadata_lock = threading.Lock()
         self.start = start
         self.profiler=WallProfile(getattr(args,'profile_backup_overhead',False),start)
         self.profile_saved=False
+        self.normal_step_samples = None
+        self.full_calibration_at_fault = getattr(args, 'full_calibration_at_fault', False)
         self.manifest = {r['request_id']: r for r in self.requests}
         # manifest/normal/recovered 用稳定的公开 ID；internal_ids 将原生 ID 映射回来。
         # recovery_order 保存原生 ID，因它直接用于操作 vLLM 队列。
         self.internal_ids, self.normal, self.recovered, self.recovery_order = {}, {}, {}, []
+        self.backup_arrivals = ({} if args.recovery_order == 'source'
+                                and getattr(args, 'source_submission_order', False) else None)
         with self.profiler.stage('replay_setup'):
             self.journal = PrefailureReplay(self.context,self.worker)
         self.cursor, self.previous, self.paused = 0, 0., False
@@ -384,7 +599,7 @@ class FailureRunner:
         self.original_allocate=None
         # 旧引用操作日志无法表达调度中途的释放，故不在该路径加回收重试；
         # 正常运行和推理独立备份对照则使用同一非阻塞重试。
-        if (worker==0 and getattr(args,'cpu_kv_backup_gb',0)
+        if (worker==0 and getattr(args,'cpu_kv_backup_gb',0) and not self.full_calibration_at_fault
                 and (not self.context.mode or self.context.inference_only)):
             self.original_allocate=self.scheduler.kv_cache_manager.allocate_slots
             self.scheduler.kv_cache_manager.allocate_slots=self.allocate_slots
@@ -399,8 +614,10 @@ class FailureRunner:
                 return self.cpu_transfer.clip_prefill(request,computed,count) if self.cpu_transfer else count
             self.scheduler._reserve_prefill_lookahead=clip
         self.levels, self.batches = {}, []
+        self.native_schedule, self.prefailure_tokens = [], 0
         self.scheduler._select_waiting_queue_for_scheduling = lambda: recovery_queue(
-            self.scheduler, self.recovery_order, self.original_select,self.cpu_transfer,self.join_deferred)
+            self.scheduler, self.recovery_order, self.original_select,self.cpu_transfer,self.join_deferred,
+            fill=getattr(self.args,'suffix_batch_policy','fill')=='fill')
         self.scheduler.schedule = self.schedule
 
     def run(self):
@@ -409,22 +626,38 @@ class FailureRunner:
         严格回放使用参考逻辑时间，故障后恢复实际计时；返回该实例结果，异常也执行清理。
         """
         try:
-            if getattr(self.args, 'cpu_kv_backup_gb', 0):
+            if getattr(self.args, 'cpu_kv_backup_gb', 0) and not self.full_calibration_at_fault:
                 with self.profiler.stage('backup_setup'):
-                    self.cpu_transfer = KVTransfer(self.engine,self.scheduler,self.context.cpu_handle,self.profiler)
+                    if self.cpu_transfer is None:
+                        self.cpu_transfer = KVTransfer(self.engine,self.scheduler,self.context.cpu_handle,self.profiler)
+                    else:
+                        self.cpu_transfer.profiler = self.profiler
                 if self.worker == 0 and (self.journal.mode != 'replay' or self.context.inference_only):
-                    self.cpu_backup = SourceKVBackup(self.cpu_transfer,getattr(self.args,'backup_policy','full'),
+                    # 旧引用操作回放和显式同步控制保持原路径；正式异步实验在后台保护上一版状态。
+                    background=(getattr(self.args,'replay_backup_mode','async')=='async'
+                                and (not self.context.mode or self.context.inference_only))
+                    backup_class=BackgroundKVBackup if background else SourceKVBackup
+                    policy = getattr(self.args, 'backup_policy', 'full')
+                    backup_options = dict(pool_policy=getattr(self.args,'backup_pool_policy','reselect'),
+                        placement_policy=getattr(self.args,'backup_placement_policy','replan'))
+                    if background:
+                        backup_options.update(ids=self.internal_ids, publish=self.send_cpu_metadata)
+                        if policy in PREFIX_BACKUP_POLICIES:
+                            backup_options['model_executor'] = self.engine.engine_core.engine_core.model_executor
+                    self.cpu_backup = backup_class(self.cpu_transfer,policy,
                         getattr(self.args,'manifest_mode','delta'),getattr(self.args,'manifest_debug_oracle',False),
                         queue_config=dict(survivors=list(range(1,self.args.instances)),
                             min_shared_tokens=self.args.kv_min_shared_tokens,split_factor=self.args.kv_split_factor,
-                            mode=self.args.recovery_mode)
-                        if getattr(self.args,'backup_policy','full')=='group-prefix-queue' else None)
+                            mode=self.args.recovery_mode, strategy=self.args.recovery_scheduler,
+                            order=self.args.recovery_order, source_arrival_times=self.backup_arrivals)
+                        if self.args.instances>1 else None, **backup_options)
                     self.cpu_backup.publish_invalidations=self.publish_cpu_updates
             while True:
                 if self.cpu_backup is not None and not self.paused:
-                    # 先发布已完成的备份再检查故障；冻结时不额外等待 DMA。
+                    # 后台自行发布 READY。前台归还 GPU 引用，串行路径还负责发布。
                     self.cpu_backup.poll()
-                    self.publish_cpu_updates()
+                    if not isinstance(self.cpu_backup, BackgroundKVBackup):
+                        self.publish_cpu_updates()
                 now = time.perf_counter()-self.start
                 forced = None
                 if not self.paused and self.journal.mode=='replay':
@@ -433,6 +666,8 @@ class FailureRunner:
                     now = forced['start_s'] if forced else self.journal.data['failure_s']
                     delay = now-(time.perf_counter()-self.start)
                     if delay>0:
+                        if isinstance(self.cpu_backup, BackgroundKVBackup):
+                            self.cpu_backup.set_foreground_idle(not self.engine.has_unfinished_requests())
                         with self.profiler.stage('replay_pacing'):
                             time.sleep(min(delay,.05))
                         continue
@@ -461,6 +696,8 @@ class FailureRunner:
                                                                      max_tokens=row['output_length'],
                                                                      ignore_eos=True, detokenize=False))
                         self.internal_ids[internal] = row['request_id']
+                        if self.backup_arrivals is not None:
+                            self.backup_arrivals[internal] = self.arrivals[self.cursor]
                         if getattr(self.scheduler.requests[internal], 'cache_salt', None) is not None:
                             raise RuntimeError('Normal/forwarded request unexpectedly entered an isolated cache namespace')
                         admitted = time.perf_counter()-self.start
@@ -474,6 +711,9 @@ class FailureRunner:
                 if not self.paused and not forced and self.journal.mode!='replay' and self.failure_requested(now):
                     continue
                 self.execute_step(forced)
+                if forced is not None and self.journal.fault_only:
+                    # 参考点只约束提交节奏。空闲也消费这条记录，且不计作实际前向。
+                    self.journal.index += 1
         except BaseException as error:
             self.save_profile('diverged' if self.journal.divergence else 'error',repr(error))
             raise
@@ -504,22 +744,34 @@ class FailureRunner:
                             barrier_pause_s=self.resumed_s-self.pause_s if self.resumed_s is not None else None)))
 
     def allocate_slots(self, *positional, **keywords):
-        """原生分配失败时非阻塞回收已完成 D2H 引用，至多重试一次。
+        """原生分配失败时非阻塞回收，必要时撤掉尚未开始的备份，至多重试一次。
 
         返回原生分配结果；未完成的复制不能等待或提前释放，之后仍交由原生抢占处理。
         """
         result=self.original_allocate(*positional,**keywords)
         backup=self.cpu_backup
-        if result is not None or backup is None or backup.frozen or not backup.jobs:
+        if (result is not None or backup is None or backup.frozen
+                or (not backup.jobs and not getattr(backup,'held_blocks',None))):
             return result
         pool=self.scheduler.kv_cache_manager.block_pool
         with self.profiler.stage('allocation_reclaim'):
             counters=backup.allocation_reclaim
-            pending=sum(len(job['blocks']) for job in backup.jobs)
+            pending=(len(backup.held_blocks) if isinstance(backup,BackgroundKVBackup)
+                     else sum(len(job['blocks']) for job in backup.jobs))
             free=pool.get_num_free_blocks()
             counters['checks']+=1
-            backup.poll()  # 仅查询已完成事件，不等待 PENDING DMA。
-            released=pending-sum(len(job['blocks']) for job in backup.jobs)
+            if isinstance(backup, BackgroundKVBackup):
+                request = positional[0] if positional else keywords.get('request')
+                # 等待队列进不来并不触发抢占，避免高负载下每轮都丢备份。
+                running = getattr(getattr(request, 'status', None), 'name', None) == 'RUNNING'
+                if running:
+                    backup.cancel_unsubmitted()
+                backup.poll(reclaim_idle=True, keep_running=not running)
+            else:
+                backup.poll()
+            remaining=(len(backup.held_blocks) if isinstance(backup,BackgroundKVBackup)
+                       else sum(len(job['blocks']) for job in backup.jobs))
+            released=pending-remaining
             counters['released_blocks']+=released
             counters['freed_gpu_blocks']+=pool.get_num_free_blocks()-free
         if not released:
@@ -575,9 +827,16 @@ class FailureRunner:
                 request = self.scheduler.requests[rid]
                 cached = max(0, min(request.num_computed_tokens-count, request.num_prompt_tokens))
                 state['gpu_cached_tokens_first_schedule'] = cached
-        # 故障前也记录真实批次，便于核对提高 QPS 后是否用满预算；
-        # 不能仅凭 waiting 或 running 数量推断一次前向是否已满。
-        if scheduled.num_scheduled_tokens:
+        allocation = scheduled.num_scheduled_tokens
+        if self.failure_time is None and not self.journal.legacy_signature:
+            # 故障前的报告只需要原生调度总量；逐步回放只需要请求 ID 和 token 数。
+            self.prefailure_tokens = (scheduled.total_num_scheduled_tokens if allocation else 0)
+            if self.journal.mode and not self.journal.fault_only:
+                self.native_schedule = [[self.internal_ids[rid], count]
+                                        for rid, count in allocation.items() if count > 0]
+        # 故障后的报告、旧日志和显式诊断仍然需要逐请求的实际调度细节。
+        if allocation and (self.failure_time is not None or self.journal.legacy_signature
+                           or self.profiler.enabled):
             snapshot = running_snapshot(self.scheduler, scheduled, self.manifest, self.internal_ids)
             active = []
             for row in snapshot['requests']:
@@ -655,7 +914,17 @@ class FailureRunner:
         waiting = [self.internal_ids[r.request_id] for q in (self.scheduler.skipped_waiting, self.scheduler.waiting)
                    for r in q]
         checkpoints = []
+        verification = (self.journal.finish(self.scheduler, self.internal_ids, self.cursor, now)
+                        if self.journal.fault_only else None)
         if self.worker == 0:
+            if self.full_calibration_at_fault:
+                # 容量校准单独执行。先校验历史现场，再拷贝一次全量 KV。
+                verification = self.journal.finish(self.scheduler,self.internal_ids,self.cursor,now,
+                                                   stability=stability)
+                self.cpu_transfer = KVTransfer(self.engine,self.scheduler,self.context.cpu_handle,self.profiler)
+                self.cpu_backup = SourceKVBackup(self.cpu_transfer, 'full')
+                self.cpu_backup.submit()
+                self.cpu_backup.before_replayed_step()
             if self.cpu_transfer is not None:
                 if self.journal.mode == 'replay' and not self.context.inference_only:
                     self.cpu_snapshot = self.journal.data['cpu_kv_snapshot']
@@ -680,10 +949,13 @@ class FailureRunner:
                     prompt_token_ids=row['tokens'], generated_token_ids=generated,
                     source_arrival_s=state['arrival_s'], source_first_s=state['first_s'],
                     source_last_token_s=state['last_token_s']))
+                if self.args.recovery_scheduler == 'recompute-balanced':
+                    checkpoints[-1]['recovery_block_keys'] = SourceKVBackup.request_keys(request)
                 if self.cpu_snapshot is not None:
                     checkpoints[-1]['cpu_kv'] = self.cpu_snapshot['requests'][rid]
-        verification = self.journal.finish(self.scheduler,self.internal_ids,self.cursor,now,stability=stability,
-                                      cpu_snapshot=self.cpu_snapshot)
+        if verification is None:
+            verification = self.journal.finish(self.scheduler,self.internal_ids,self.cursor,now,stability=stability,
+                                               cpu_snapshot=self.cpu_snapshot)
         self.save_profile('fault_verified')
         before = dict(kind='pre_failure', worker=self.worker, gpu=self.gpu, time_s=now,
                       stopped_monotonic_s=stopped_clock, prefailure_wall_s=stopped_clock-self.start,
@@ -693,10 +965,20 @@ class FailureRunner:
                       waiting_ids=waiting, future_not_submitted=len(self.arrivals)-self.cursor,
                       waiting_request_states=[compact_record(self.normal[rid]) for rid in waiting],
                       checkpoints=checkpoints, **snapshot,**verification)
+        if self.worker != 0 and self.args.recovery_scheduler == 'recompute-balanced':
+            from .cpu_kv import _key
+
+            # 故障屏障内一次读取目标已有 APC，日常 Step 不增加扫描或查询。
+            pool = self.scheduler.kv_cache_manager.block_pool
+            before['recovery_cached_blocks'] = {
+                _key(block.block_hash) for block in pool.blocks
+                if not block.is_null and block.block_hash is not None
+                and block.block_hash_num_tokens and block.block_hash_num_tokens % 16 == 0}
         if stability is not None:
             before['stability'] = stability
         if self.cpu_snapshot is not None:
             before['cpu_backup'] = self.cpu_snapshot['stats']
+            before['cpu_recovery_plan'] = self.cpu_snapshot.get('recovery_plan')
             before['cpu_directory'] = self.cpu_snapshot.get('slot_directory',{})
             before['cpu_epoch'] = self.cpu_snapshot.get('epoch')
         if self.worker == 0:
@@ -705,6 +987,25 @@ class FailureRunner:
             before['future_requests'] = [dict(row, arrival_s=arrival)
                                          for row, arrival in zip(self.requests[self.cursor:], self.arrivals[self.cursor:])]
         before['latencies'] = list(self.normal.values())
+        if self.normal_step_samples is not None:
+            before['normal_step_samples'] = self.normal_step_samples
+        if getattr(self.args, 'measure_prefailure_wall', False):
+            # 回放的 first_s/completed_s 沿用参考时间。对照原生推理使用本轮实际输出时钟。
+            before['wall_latencies'] = []
+            for state in self.normal.values():
+                first, done = state['first_epoch'], state['completion_epoch']
+                if first is not None:
+                    before['wall_latencies'].append(dict(
+                        request_id=state['request_id'], first_s=first-self.start,
+                        completed_s=done-self.start if done is not None else None,
+                        ttft_ms=1000*(first-self.start-state['arrival_s']),
+                        tpot_ms=1000*(done-first)/(state['last_tokens']-1)
+                            if done is not None and state['last_tokens'] > 1 else None))
+        if self.worker == 0 and getattr(self.args, 'capture_actual_full', False):
+            # Full 校准只在故障边界读取原生块表，不增加日常 Step 的扫描开销。
+            from .cpu_kv import collect_actual_full
+            before['actual_full_kv'] = collect_actual_full(
+                self.scheduler, self.internal_ids, self.args.calibration_block_bytes)
         return before
 
     def enter_failure_barrier(self, now):
@@ -714,6 +1015,8 @@ class FailureRunner:
         if not self.connection.poll(self.args.startup_timeout):
             raise TimeoutError('Failure snapshot barrier timed out')
         command = self.connection.recv()
+        if command['action'] == 'stop':
+            return False
         self.start = command.get('timeline_start',self.start)
         if self.worker == 0:
             if command['action'] != 'fail':
@@ -798,6 +1101,9 @@ class FailureRunner:
                 items.append((request,checkpoint['cpu_kv'],state))
                 manifest=checkpoint['cpu_kv']
                 state['cpu_backup_tokens'] = len(manifest.get('blocks',manifest['slots']))*16
+                state.update({key:manifest[key] for key in
+                    ('backup_snapshot_step','recovery_target_step','backup_lag_steps','missing_computed_tokens')
+                    if key in manifest})
                 state['cpu_unpublished_ready_blocks']=manifest.get('unpublished_ready_blocks',0)
                 refs=manifest.get('blocks',[])
                 state['cpu_backup_ranges'] = ([(refs[0]['logical_block']*16,(refs[-1]['logical_block']+1)*16)]
@@ -837,20 +1143,23 @@ class FailureRunner:
         self.resumed_s = time.perf_counter()-self.start
         return True
 
-    def send_cpu_metadata(self, updates, recovery_plan=None):
+    def send_cpu_metadata(self, updates, recovery_plan=None, profiler=None):
         """发送请求/token/目录增量和可选恢复计划，记录 IPC，不发送完整 KV 字节。"""
         message=dict(kind='cpu_kv_metadata',worker=self.worker,gpu=self.gpu,updates=updates)
         if recovery_plan is not None:
             message['recovery_plan']=recovery_plan
-        with self.profiler.stage('ipc_serialization'):
+        profiler=self.profiler if profiler is None else profiler
+        with profiler.stage('ipc_serialization'):
             payload=ForkingPickler.dumps(message)
-        self.profiler.add('ipc_bytes',len(payload))
-        self.profiler.add('ipc_messages',1)
+        profiler.add('ipc_bytes',len(payload))
+        profiler.add('ipc_messages',1)
         if any('manifest_delta' in row or 'signature' in row for row in updates):
-            self.profiler.add('manifest_ipc_bytes',len(payload))
-            self.profiler.add('manifest_ipc_messages',1)
-        with self.profiler.stage('ipc_transport_wait'):
-            self.connection.send_bytes(payload)
+            profiler.add('manifest_ipc_bytes',len(payload))
+            profiler.add('manifest_ipc_messages',1)
+        # 同一管道的 token 更新和后台目录不能交错写；失效消息必须先于槽位覆盖。
+        with profiler.stage('ipc_transport_wait'):
+            with self.metadata_lock:
+                self.connection.send_bytes(payload)
 
     @profile_phase('metadata_publish')
     def publish_cpu_updates(self):
@@ -903,13 +1212,22 @@ class FailureRunner:
         """
         self.levels.clear()
         self.batches.clear()
-        if self.engine.has_unfinished_requests():
+        self.native_schedule, self.prefailure_tokens = [], 0
+        has_work = self.engine.has_unfinished_requests()
+        if isinstance(self.cpu_backup, BackgroundKVBackup) and not self.paused:
+            self.cpu_backup.set_foreground_idle(not has_work)
+        if has_work:
             if (self.cpu_backup is not None and self.context.inference_only and not self.paused
                     and getattr(self.args,'replay_backup_mode','async')=='step-fenced'):
                 self.cpu_backup.before_replayed_step()
                 self.publish_cpu_updates()
             step_start = forced['start_s'] if forced else time.perf_counter()-self.start
             physical_before=self.profiler.snapshot() if self.profiler.enabled and not self.paused else None
+            if physical_before is not None and isinstance(self.cpu_backup, BackgroundKVBackup):
+                ready_step, ready_bytes, copied_bytes = self.cpu_backup.progress
+                physical_before['backup_progress'] = dict(
+                    source_step=self.cpu_backup.step, ready_step=ready_step,
+                    ready_bytes=ready_bytes, completed_d2h_bytes=copied_bytes)
             observe=(self.cpu_transfer is not None
                      and getattr(self.cpu_transfer,'demand_mode',None)=='suffix-overlap'
                      and any(g['state']!='ready' for g in self.cpu_transfer.demand_groups.values()))
@@ -917,8 +1235,14 @@ class FailureRunner:
                 head_begin=self.cpu_transfer.torch.cuda.Event(enable_timing=True)
                 head_end=self.cpu_transfer.torch.cuda.Event(enable_timing=True)
                 self.demand_head_event=head_begin
+            physical_forward_begin=time.perf_counter()
             with self.profiler.stage('engine_step'):
                 outputs = self.engine.step()
+            output_clock = (time.perf_counter() if not self.paused
+                            and getattr(self.args, 'measure_prefailure_wall', False) else None)
+            if isinstance(self.cpu_backup,BackgroundKVBackup) and not self.paused:
+                self.cpu_backup.forward_intervals.append((self.cpu_backup.step+1,
+                    physical_forward_begin,time.perf_counter()))
             if observe:
                 self.demand_head_event=None
                 head_end.record()
@@ -928,26 +1252,38 @@ class FailureRunner:
                     for batch in self.batches for row in batch['scheduled_requests']
                     if (plan:=self.cpu_transfer.pending.get(row['scheduler_request_id'])) is not None)
                 self.cpu_transfer.demand_step_timing(head_begin,head_end,1000*(ended-step_start),heads)
-            if not self.paused:
+            if not self.paused and self.journal.fault_only:
+                self.journal.forward_count += 1
+            elif not self.paused:
                 with self.profiler.stage('replay_verification'):
                     diagnostic=(dict(before_forward=physical_before,allocator=self.allocator_summary())
                                 if physical_before is not None else None)
                     self.journal.step(self.cursor,step_start,ended,self.batches,outputs,
-                                      cpu_ops=self.step_cpu_ops,diagnostic=diagnostic)
+                                      cpu_ops=self.step_cpu_ops,diagnostic=diagnostic,
+                                      native_schedule=(None if self.journal.legacy_signature
+                                                       else self.native_schedule))
             with self.profiler.stage('output_bookkeeping'):
                 # 引擎返回累计输出列表；只把新增 token 发给父进程，延迟以本轮返回时刻记账。
+                metadata_updates=[]
                 for result in outputs:
                     state = self.recovered.get(result.request_id) or self.normal[result.request_id]
                     tokens = len(result.outputs[0].token_ids) if result.outputs else 0
                     if self.cpu_backup is not None and not self.paused:
-                        self.send_cpu_metadata([dict(request_id=result.request_id,
+                        if result.finished and isinstance(self.cpu_backup,BackgroundKVBackup):
+                            self.cpu_backup.note_completed(result.request_id)
+                        metadata_updates.append(dict(request_id=result.request_id,
                             new_tokens=(list(result.outputs[0].token_ids[state['last_tokens']:]) if result.outputs else []),
-                            completed=result.finished)])
+                            completed=result.finished))
                     if result.finished and (not result.outputs
                                             or result.outputs[0].finish_reason != 'length'
                                             or tokens != state['output_length']):
                         raise RuntimeError(f'Unexpected completion: {result.request_id}')
                     first = update_latency(state, tokens, ended, result.finished)
+                    if output_clock is not None:
+                        if first:
+                            state['first_epoch'] = output_clock
+                        if result.finished:
+                            state['completion_epoch'] = output_clock
                     if first and state.get('is_recovery'):
                         state['first_token_batch'] = self.recovery_batch_id
                         state['first_new_token_id'] = result.outputs[0].token_ids[0]
@@ -956,6 +1292,8 @@ class FailureRunner:
                             json.dumps(list(result.outputs[0].token_ids)).encode()).hexdigest()
                         if getattr(self.args, 'record_recovery_tokens', False):
                             state['continuation_token_ids'] = list(result.outputs[0].token_ids)
+                if metadata_updates:
+                    self.send_cpu_metadata(metadata_updates)
             if self.cpu_backup is not None and not self.paused:
                 self.cpu_backup.submit()
             if self.cpu_transfer is not None:
@@ -963,6 +1301,12 @@ class FailureRunner:
                 for key in list(getattr(self.cpu_transfer,'demand_deferred',{})):
                     self.cpu_transfer.load_demand(self.cpu_transfer.demand_groups[key]['items'][0][0])
             with self.profiler.stage('batch_bookkeeping'):
+                if self.prefailure_tokens and not self.batches:
+                    budget = min(getattr(self.scheduler, 'max_num_scheduled_tokens', self.args.batch_tokens),
+                                 self.args.batch_tokens)
+                    self.batch_rows.append(dict(time_s=step_start, tokens=self.prefailure_tokens,
+                        full=self.prefailure_tokens == budget, mixed=False,
+                        kv_usage=getattr(getattr(self.scheduler, 'kv_cache_manager', None), 'usage', None)))
                 if self.batches:
                     for batch in self.batches:
                         active = batch['scheduled_requests']
@@ -970,6 +1314,11 @@ class FailureRunner:
                             state = self.recovered.get(row['request_id'])
                             if state is not None:
                                 state['scheduled_batch_ids'].append(batch['batch_id'])
+                                if getattr(self.args, 'measure_prefailure_wall', False):
+                                    # 只统计故障前已计算过的位置，包含抢占后再次执行的同一段。
+                                    missing = state['source_computed_tokens']-row['computed_tokens_before_step']
+                                    state['recomputed_tokens'] = (state.get('recomputed_tokens', 0)
+                                        +max(0, min(row['scheduled_tokens'], missing)))
                                 if row['prefill_tokens']:
                                     state['prefill_scheduled_tokens'] += row['prefill_tokens']
                                     # 此值累计整轮 Step 墙钟，含其他请求工作；并非该请求独占的 Prefill 内核耗时。
@@ -1004,7 +1353,7 @@ class FailureRunner:
                                   outstanding=outstanding+ingress,ingress=ingress))
             self.previous = ended
 
-        return dict(scheduled_tokens=sum(b['total_scheduled_tokens'] for b in self.batches),
+        return dict(scheduled_tokens=self.prefailure_tokens or sum(b['total_scheduled_tokens'] for b in self.batches),
             head_tokens=sum(row['prefill_tokens'] for b in self.batches for row in b['scheduled_requests']
                             if row['cohort']=='recovery'))
 

@@ -1,0 +1,8 @@
+# 仅约束 LMCache 安装，不替换旧环境的 CUDA/Torch wheel。
+lmcache==0.5.6
+numpy==2.2.6
+torch==2.13.0
+transformers==5.17.0
+huggingface-hub==1.33.0
+tokenizers==0.23.2
+safetensors==0.8.0
