@@ -99,7 +99,6 @@ def observation_summary(loads, batches, lower=0., upper=math.inf):
 
 FAILURE_REPORT_FILES = ('before_failure.md', 'failure_schedule.md', 'after_recovery.md')
 RECOVERY_STRATEGY_NAMES = {'equal':'按请求数均分','prefill-balanced':'按新增 prefill 负载均衡',
-                           'recompute-balanced':'按可用 KV 扣除后的重算量贪心均衡',
                            'kv-aware-no-balanced':'共享前缀整组轮询',
                            'kv-aware':'共享前缀分组并平衡 prefill'}
 
@@ -293,48 +292,14 @@ def failure_markdown(name, data):
             parts.append(f"最小共享前缀：{data['kv_min_shared_tokens']} tokens。")
         order = data.get('recovery_order','source')
         parts.append(f'目标实例内队列顺序：`{order}`；全部请求直接入队，无外层组内等待。')
-        if data.get('recovery_placement_policy')=='fixed-prefix':
-            parts.append('在线预测固定旧请求的目标；新请求先比较本目标活跃请求可提供的共享前缀，'
-                         '前缀相同时选择预计补算负载最小的实例。卡内仍执行配置的排序规则。')
         if 'recovery_plan_reused' in data:
             method = (f"复用故障前预测计划（版本 {data['recovery_plan_version']}）"
                       if data['recovery_plan_reused'] else '故障时计算恢复计划')
-            if data.get('recovery_plan_backup_step') is not None:
-                method=(f"沿用已完成备份 Step {data['recovery_plan_backup_step']} 的计划"
-                        f"（预测于 Step {data['recovery_plan_forecast_step']}）")
-            elif data.get('recovery_plan_locked') and not data['recovery_plan_reused']:
-                method=('尚无完成的备份计划，故障请求按 equal 轮询分配'
-                        if data.get('recovery_append_policy')=='equal' else
-                        ('尚无完成的备份计划，故障请求按缺失量 balanced 分配'
-                         if strategy=='recompute-balanced' else
-                         '尚无完成的备份计划，故障请求按完整输入长度 balanced 分配'))
             parts.append(f"计划来源：{method}；故障时校验/计算耗时："
                          f"{number(data['recovery_scheduling_ms'])} ms。")
-            if data.get('recovery_new_requests'):
-                rule=('按共享前缀优先、预计补算负载次优分配'
-                      if data.get('recovery_append_policy')=='prefix-then-load' else
-                      '按 source 顺序 equal 轮询，不比较负载'
-                      if data.get('recovery_append_policy')=='equal' else
-                      ('扣除 READY CPU 前缀后均衡分配' if strategy=='recompute-balanced' else
-                       '按完整输入长度均衡分配，不抵扣 CPU 备份'))
-                parts.append(f"旧计划之外新增 {data['recovery_new_requests']} 个故障请求，"
-                             f'{rule}，追加到保留队列的末尾。')
         if data.get('recovery_cache_policy')=='shared':
             parts.append('缓存统一共享：组内、组外及正常请求可按真实前缀匹配；前缀组仅用于调度。')
-        if strategy == 'recompute-balanced' and not data.get('recovery_plan_locked'):
-            parts.append(
-                '按源请求顺序逐个分配，选择“目标已有恢复负载 + 此请求缺失 tokens”最小的实例。'
-                '扣除故障时实际 READY CPU 前缀、目标 GPU 已有连续前缀，以及已分配请求预计形成的共享前缀，'
-                '重叠部分取最大值，至少留一个 token 前向。'
-                '估计未预知后续 APC 淘汰和抢占，实际 Prefill 另见恢复结果。')
-            parts.append(table(
-                ['请求', '目标 GPU', 'READY CPU 前缀', '目标 GPU 前缀', '已分配请求可共享',
-                 '分配时重算量', '分配后累计重算量', '最终队列预计 Prefill'],
-                [[r['original_request_id'], r['target_gpu'], r['cpu_prefix_tokens'],
-                  r['target_prefix_tokens'], r['assigned_prefix_tokens'], r['allocation_recompute_tokens'],
-                  r['allocation_load_tokens'], r['estimated_prefill_tokens']] for r in sorted(
-                      assigned, key=lambda r: (r['target_worker'], r['queue_rank']))]))
-        if order != 'source' or data.get('recovery_plan_backup_step') is not None:
+        if order != 'source':
             parts.append(table(['目标 GPU','恢复队首 → 队尾'],[
                 [gpu,' → '.join(r['original_request_id'] for r in
                     sorted((r for r in assigned if r['target_gpu']==gpu),key=lambda r:r.get('queue_rank',0)))]

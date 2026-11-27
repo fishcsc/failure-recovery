@@ -228,7 +228,7 @@ def build_args(cli):
         '--max-model-len', str(cli.max_model_len), '--batch-tokens', str(cli.batch_tokens),
         '--max-num-seqs', str(cli.max_num_seqs), '--gpu-memory-utilization', str(cli.gpu_util),
         '--seed', str(cli.seed), '--ingress-policy', 'bounded', '--recovery-mode', 'resume',
-        '--backup-pool-policy', cli.pool_policy, '--kv-load-policy', 'demand',
+        '--kv-load-policy', 'demand',
         '--kv-restore-mode', 'serial', '--replay-backup-mode', 'async', '--manifest-mode', 'delta'])
     args.source_submission_order = True
     args.cpu_kv_backup_bytes = 0
@@ -478,7 +478,7 @@ def main(argv=None):
     parser.add_argument('--batch-tokens', type=int, default=8192)
     parser.add_argument('--max-num-seqs', type=int, default=256)
     parser.add_argument('--gpu-util', type=float, default=.90)
-    parser.add_argument('--pool-policy', choices=('retain-active', 'reselect'), default='retain-active')
+    parser.add_argument('--pool-policy', choices=('reselect',), default='reselect', help='旧版只支持按优先级重选替换')
     parser.add_argument('--kv-only', action='store_true', help='实验2仅跑kv-aware/group-ratio，共10组/现场')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--dry-run', action='store_true')

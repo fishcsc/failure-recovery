@@ -1,7 +1,7 @@
 {
-  "version": "a6000-current-20261127",
-  "prior_repository_commit": "dbbdd46ed2f8f0436343abf6ed69346042acb699",
-  "legacy_package": "failure_recovery_qwen3_32b_a100_20261103",
+  "version": "a6000-legacy-20261127",
+  "branch": "legacy",
+  "prior_repository_commit": "a3aa9b36c47b2314bbaf4c0c170d766a4c4889a0",
   "target": {
     "host": "amax407",
     "model": "/data2/scchen/tp_error/models/Qwen3-8B",
@@ -13,13 +13,17 @@
       "bytes": 268,
       "sha256": "6f1119dd09452530546b2ac55f03851c249b5770d19ac84e48118955286d0e94"
     },
+    "LEGACY_PROVENANCE.json": {
+      "bytes": 1317,
+      "sha256": "d4d83d3ce38ce48712160ba83b8bffaee9249663402fa5fa396cbbee0e5da5db"
+    },
     "README.md": {
-      "bytes": 8922,
-      "sha256": "0fa95023635fb329768e187805ee87c2d7e33e2ddf51ff38ca216c8804875b92"
+      "bytes": 5627,
+      "sha256": "3f9f6d2b04d491315769aed4b944dceab92020e4d9b96e5194d7bcccc7a86e4a"
     },
     "VALIDATION.md": {
-      "bytes": 2695,
-      "sha256": "33161fd05c1a9e4c898f9beb6c3f7d02fd0000acda219a30498b21fc7f162dd8"
+      "bytes": 994,
+      "sha256": "ae78a6266c64c22dbeb48dbbb9f3198bd77afdbce8e5e317c4ec5e703a662ac2"
     },
     "config.env.example": {
       "bytes": 465,
@@ -30,8 +34,12 @@
       "sha256": "dcccf98c9b1d6a3069482d11cbfc1bd104160c857b10ba02e94727b0eaad02e2"
     },
     "docs/MIGRATION.md": {
-      "bytes": 11267,
-      "sha256": "c92806db2f1ea49566bce38a8154993f7339c6e7a6cf32eba70754079983c63d"
+      "bytes": 2691,
+      "sha256": "74ec728fead4d1e1eac72f8e9d15ee66ee7878fdc9fe58c26840c074b8f43293"
+    },
+    "docs/VERSIONS.md": {
+      "bytes": 3973,
+      "sha256": "e2bc1f05b4a8dff92c0238e244febdf8d07439c25894f980cb455df76c54e505"
     },
     "environment/lmcache-constraints.txt": {
       "bytes": 196,
@@ -46,32 +54,32 @@
       "sha256": "c06f4d539989cab26790b7d8730fff2bb1ae272cd2c91acbafdcc32981aab518"
     },
     "experiments.py": {
-      "bytes": 31611,
-      "sha256": "2c185163521aedb07477b09180c5aa5dbac837f654e261c123fdd9540fd33699"
+      "bytes": 31597,
+      "sha256": "2f3e53ee67379190392212091d85559a019979ed01b0fba7ee537f0285dd238e"
     },
     "failure_recovery/cpu_kv.py": {
-      "bytes": 131799,
-      "sha256": "fce314bd3c7d6df58d280e01e5c8bf3f7088a34f603f5c71fc237331e715d32d"
+      "bytes": 123704,
+      "sha256": "1c59b2e90b70f682324ba314c41f32f4aef6ab7c164649741d646b461bee24ac"
     },
     "failure_recovery/engine.py": {
-      "bytes": 87009,
-      "sha256": "577814b05c08b2a661ac24e4141512ba0ef9b730ca3f54377ec8755d58ca178f"
+      "bytes": 86008,
+      "sha256": "c01e9ff859499084347939ffbd6bfbefb8661b4504fe860665156df924f0ff48"
     },
     "failure_recovery/experiment.py": {
-      "bytes": 42989,
-      "sha256": "5f03cf9b22ff6cd17eb62f45e9992c5681bacb9a2ea8d93fe7340c5c840a792c"
+      "bytes": 40866,
+      "sha256": "f724afbf550168c02af7fc2b8dbc0c6c8cae3f85bdc36b233e92144cfa6caa9c"
     },
     "failure_recovery/main.py": {
-      "bytes": 24791,
-      "sha256": "673b9d41be98167e5108fc6db1c68ca5c0e7e9dd227758b31e9be71bc747076a"
+      "bytes": 24080,
+      "sha256": "670464362138aa967db220e3a68e1b3c80bf9aa5403799f684e99cd315f78901"
     },
     "failure_recovery/report.py": {
-      "bytes": 74693,
-      "sha256": "d3dfce33a2a1ef47a3c475bd5d315e37a0e2beae3b771c5385a6719444bcd740"
+      "bytes": 71531,
+      "sha256": "0d722a1a32321d019b9466475d9792c1de79d6c63f1b8d2bf8478d1e96690694"
     },
     "failure_recovery/scheduling.py": {
-      "bytes": 38297,
-      "sha256": "a399e5c4bb5c7774cb55170521023bbdd09342fbb734b6cb9d2f78a438d5b295"
+      "bytes": 24758,
+      "sha256": "d0fa5502879f87cd350eb21fa61b1bdcfe5794dfa5d05fef5c12813e04caa8c7"
     },
     "metrics.py": {
       "bytes": 23730,
@@ -93,17 +101,13 @@
       "bytes": 821,
       "sha256": "ac1606cf337e9504025598ebce7bbfe9d599865807c4ae4459b0fd559bd44cf3"
     },
-    "tests/test_backup_runtime.py": {
-      "bytes": 68510,
-      "sha256": "cff4d8d3154b41b548de9c13f06b0d6297061fa19e25544a729ca3e6fe53aa5d"
-    },
-    "tests/test_fixed_prefix.py": {
-      "bytes": 6017,
-      "sha256": "9c205efc5dc7f49b02350ba839532f45ef191d72df7b0a3e5828ca352af1f4d9"
+    "tests/test_legacy_algorithms.py": {
+      "bytes": 2783,
+      "sha256": "e2dffa220aa3588519c94df0fd256732733c72b419ad9fd64c16ae7cfb863637"
     },
     "tests/test_portable_experiments.py": {
-      "bytes": 12647,
-      "sha256": "55e032018e791b2229ed625d025f5a957d5e78f3933d2a44eb301207d725c117"
+      "bytes": 12645,
+      "sha256": "c3d745426ec2ccac7073d3b4b25d10a224c456eaaa45921ea3f9f46d150d8f3b"
     },
     "workload.py": {
       "bytes": 16900,

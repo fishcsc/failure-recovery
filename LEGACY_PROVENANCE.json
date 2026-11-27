@@ -1,0 +1,19 @@
+{
+  "snapshot": "squality_overview_fault_only_20261122_113339_runtime",
+  "sha256": {
+    "failure_recovery/main.py": "d3548dd853dfeb16b11a50b058077e3e755660875ed76b1e57aeec9cda2670d9",
+    "failure_recovery/experiment.py": "f724afbf550168c02af7fc2b8dbc0c6c8cae3f85bdc36b233e92144cfa6caa9c",
+    "failure_recovery/engine.py": "5fb5f90439642beaf183ceeddb7f344a7e2441bda0501a9d83f4ac902a88aa18",
+    "failure_recovery/cpu_kv.py": "9dd2a8463d688286bca7de8d5b7ef139787f0c64870a6c70e78a251e54126ac0",
+    "failure_recovery/scheduling.py": "d0fa5502879f87cd350eb21fa61b1bdcfe5794dfa5d05fef5c12813e04caa8c7",
+    "failure_recovery/report.py": "0d722a1a32321d019b9466475d9792c1de79d6c63f1b8d2bf8478d1e96690694",
+    "workload.py": "2e406ace28c79eab3aa23c0df9bb1bc9b42fb9fb9d8da5ad9bf91021f42a1e22",
+    "metrics.py": "f0b0a1b69b569a0687dd03fa7dfcb7b81004052dacf1ce1219e0394ff402d668"
+  },
+  "portability_changes": [
+    "main.py：模型默认路径改为MODEL环境变量",
+    "cpu_kv.py：仅追加实际Full统计函数",
+    "engine.py：仅增加故障屏障的实际Full统计返回；不改变推理/调度/备份流程"
+  ],
+  "note": "scheduling.py、experiment.py、report.py、workload.py、metrics.py与历史快照逐字节一致；移植入口统一预算和新参考，不宣称重现历史绝对时间。"
+}

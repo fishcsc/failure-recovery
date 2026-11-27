@@ -22,8 +22,7 @@ from workload import SEED, make_prompt, request_prompt, workload_identity
 from metrics import StabilityGate, latency_summary, running_snapshot
 
 from .cpu_kv import (
-    PREFIX_BACKUP_POLICIES, QUEUE_BACKUP_POLICIES, BackgroundKVBackup, KVTransfer,
-    SourceKVBackup, WallProfile, profile_phase,
+    PREFIX_BACKUP_POLICIES, BackgroundKVBackup, KVTransfer, SourceKVBackup, WallProfile, profile_phase,
 )
 from .report import compact_record, metric_summary, update_latency
 
@@ -580,7 +579,8 @@ class FailureRunner:
         # manifest/normal/recovered 用稳定的公开 ID；internal_ids 将原生 ID 映射回来。
         # recovery_order 保存原生 ID，因它直接用于操作 vLLM 队列。
         self.internal_ids, self.normal, self.recovered, self.recovery_order = {}, {}, {}, []
-        self.backup_arrivals = ({} if args.recovery_order == 'source'
+        self.backup_arrivals = ({} if getattr(args, 'backup_policy', None) == 'group-prefix-queue'
+                                and args.recovery_order == 'source'
                                 and getattr(args, 'source_submission_order', False) else None)
         with self.profiler.stage('replay_setup'):
             self.journal = PrefailureReplay(self.context,self.worker)
@@ -638,8 +638,7 @@ class FailureRunner:
                                 and (not self.context.mode or self.context.inference_only))
                     backup_class=BackgroundKVBackup if background else SourceKVBackup
                     policy = getattr(self.args, 'backup_policy', 'full')
-                    backup_options = dict(pool_policy=getattr(self.args,'backup_pool_policy','reselect'),
-                        placement_policy=getattr(self.args,'backup_placement_policy','replan'))
+                    backup_options = {}
                     if background:
                         backup_options.update(ids=self.internal_ids, publish=self.send_cpu_metadata)
                         if policy in PREFIX_BACKUP_POLICIES:
@@ -650,7 +649,7 @@ class FailureRunner:
                             min_shared_tokens=self.args.kv_min_shared_tokens,split_factor=self.args.kv_split_factor,
                             mode=self.args.recovery_mode, strategy=self.args.recovery_scheduler,
                             order=self.args.recovery_order, source_arrival_times=self.backup_arrivals)
-                        if self.args.instances>1 else None, **backup_options)
+                        if policy=='group-prefix-queue' else None, **backup_options)
                     self.cpu_backup.publish_invalidations=self.publish_cpu_updates
             while True:
                 if self.cpu_backup is not None and not self.paused:
@@ -949,8 +948,6 @@ class FailureRunner:
                     prompt_token_ids=row['tokens'], generated_token_ids=generated,
                     source_arrival_s=state['arrival_s'], source_first_s=state['first_s'],
                     source_last_token_s=state['last_token_s']))
-                if self.args.recovery_scheduler == 'recompute-balanced':
-                    checkpoints[-1]['recovery_block_keys'] = SourceKVBackup.request_keys(request)
                 if self.cpu_snapshot is not None:
                     checkpoints[-1]['cpu_kv'] = self.cpu_snapshot['requests'][rid]
         if verification is None:
@@ -965,20 +962,10 @@ class FailureRunner:
                       waiting_ids=waiting, future_not_submitted=len(self.arrivals)-self.cursor,
                       waiting_request_states=[compact_record(self.normal[rid]) for rid in waiting],
                       checkpoints=checkpoints, **snapshot,**verification)
-        if self.worker != 0 and self.args.recovery_scheduler == 'recompute-balanced':
-            from .cpu_kv import _key
-
-            # 故障屏障内一次读取目标已有 APC，日常 Step 不增加扫描或查询。
-            pool = self.scheduler.kv_cache_manager.block_pool
-            before['recovery_cached_blocks'] = {
-                _key(block.block_hash) for block in pool.blocks
-                if not block.is_null and block.block_hash is not None
-                and block.block_hash_num_tokens and block.block_hash_num_tokens % 16 == 0}
         if stability is not None:
             before['stability'] = stability
         if self.cpu_snapshot is not None:
             before['cpu_backup'] = self.cpu_snapshot['stats']
-            before['cpu_recovery_plan'] = self.cpu_snapshot.get('recovery_plan')
             before['cpu_directory'] = self.cpu_snapshot.get('slot_directory',{})
             before['cpu_epoch'] = self.cpu_snapshot.get('epoch')
         if self.worker == 0:
@@ -987,6 +974,10 @@ class FailureRunner:
             before['future_requests'] = [dict(row, arrival_s=arrival)
                                          for row, arrival in zip(self.requests[self.cursor:], self.arrivals[self.cursor:])]
         before['latencies'] = list(self.normal.values())
+        if self.worker == 0 and getattr(self.args, 'capture_actual_full', False):
+            from .cpu_kv import collect_actual_full
+            before['actual_full_kv'] = collect_actual_full(
+                self.scheduler, self.internal_ids, self.args.calibration_block_bytes)
         if self.normal_step_samples is not None:
             before['normal_step_samples'] = self.normal_step_samples
         if getattr(self.args, 'measure_prefailure_wall', False):
@@ -1001,11 +992,6 @@ class FailureRunner:
                         ttft_ms=1000*(first-self.start-state['arrival_s']),
                         tpot_ms=1000*(done-first)/(state['last_tokens']-1)
                             if done is not None and state['last_tokens'] > 1 else None))
-        if self.worker == 0 and getattr(self.args, 'capture_actual_full', False):
-            # Full 校准只在故障边界读取原生块表，不增加日常 Step 的扫描开销。
-            from .cpu_kv import collect_actual_full
-            before['actual_full_kv'] = collect_actual_full(
-                self.scheduler, self.internal_ids, self.args.calibration_block_bytes)
         return before
 
     def enter_failure_barrier(self, now):

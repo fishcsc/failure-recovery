@@ -125,14 +125,10 @@ def parse_args(argv=None, *, source_only=False):
     parser.add_argument('--record-recovery-tokens', action='store_true',
                         help='Save fault prompts and recovery IDs to /tmp/<parent>_<output-name>_records.json')
     parser.add_argument('--backup-policy', choices=['none','full','prefix-first','suffix-first',
-                        'request-fifo','recovery-queue-fifo','group-prefix-queue'], default=None,
+                        'request-fifo','group-prefix-queue'], default=None,
                         help='Online source backup policy; defaults to full with a positive CPU budget, otherwise none')
     parser.add_argument('--cpu-kv-backup-bytes', type=int,
                         help='Exact integer CPU pool bytes, exclusive with --cpu-kv-backup-gb; useful for half-slot budgets')
-    parser.add_argument('--backup-placement-policy', choices=['replan','fixed-prefix'], default='replan',
-                        help='Keep old recovery destinations; new requests prefer shared prefixes, then load')
-    parser.add_argument('--backup-pool-policy',choices=['retain-active','reselect'],default='reselect',
-                        help='Reselect by current priority by default; retain-active keeps checkpoints until requests finish')
     parser.add_argument('--kv-restore-mode',choices=['serial','suffix-overlap'],default='serial',
                         help='Serial bulk preload, or overlap suffix H2D with native head recomputation')
     parser.add_argument('--kv-load-policy',choices=['eager','demand'],default='eager',
@@ -181,9 +177,9 @@ def parse_args(argv=None, *, source_only=False):
                         help='Only require the failed source to be stable by default; background rates are independent')
     parser.add_argument('--failure-when-busy', action='store_true',
                         help='After the random time, fail at the next nonempty source running boundary; notify survivors')
-    strategies = ('equal','prefill-balanced','recompute-balanced','kv-aware-no-balanced','kv-aware')
+    strategies = ('equal','prefill-balanced','kv-aware-no-balanced','kv-aware')
     parser.add_argument('--recovery-scheduler', choices=strategies, default='equal',
-                        help='Equal counts, full-prefill LPT, greedy missing-token balance, or prefix groups')
+                        help='Equal counts, full-prefill LPT, prefix groups round-robin, or balanced prefix groups')
     queue_orders = ['source','interleave','prefix-shortest','shortest','group-first','group-ratio']
     parser.add_argument('--recovery-order',choices=queue_orders,default='prefix-shortest',
                         help='Within each target: least estimated new prefill first by default; '
@@ -227,9 +223,6 @@ def parse_args(argv=None, *, source_only=False):
     if not math.isfinite(args.cpu_kv_backup_gb) or args.cpu_kv_backup_gb < 0:
         parser.error('--cpu-kv-backup-gb must be finite and nonnegative')
     args.backup_policy=args.backup_policy or ('full' if args.cpu_kv_backup_gb else 'none')
-    if args.backup_placement_policy=='fixed-prefix' and (not args.cpu_kv_backup_gb
-            or args.backup_pool_policy!='retain-active'):
-        parser.error('fixed-prefix requires positive CPU backups and retain-active')
     if args.kv_restore_mode=='suffix-overlap' and args.backup_policy!='suffix-first':
         parser.error('suffix-overlap requires --backup-policy suffix-first and a positive CPU budget')
     if (args.backup_policy=='none') != (args.cpu_kv_backup_gb==0):

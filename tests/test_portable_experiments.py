@@ -105,13 +105,13 @@ class PortableExperimentsTests(unittest.TestCase):
         self.assertEqual(metrics[-1]['tokens_per_s'], .75)
         self.assertEqual(metrics[-1]['step_ms'], 3000)
 
-    def test_cpu_aware_placement_and_group_ratio_preserve_input(self):
+    def test_legacy_placement_ignores_cpu_and_preserves_input(self):
         rows = [dict(request_id='A', prompt_token_ids=[1]*32, cpu_ready_prefix_tokens=16),
                 dict(request_id='B', prompt_token_ids=[2]*48, cpu_ready_prefix_tokens=0)]
         original = copy.deepcopy(rows)
         placed = s.assign_prefill_balanced(rows, [1, 2, 3], mode='resume')
         costs = {r['request_id']: r['estimated_prefill_tokens'] for q in placed.values() for r in q}
-        self.assertEqual(costs, {'A': 16, 'B': 48})
+        self.assertEqual(costs, {'A': 32, 'B': 48})
         for q in placed.values():
             s.order_recovery_requests(q, 'group-ratio', 'resume')
         self.assertEqual(rows, original)

@@ -89,81 +89,20 @@ def assign_equal_count(checkpoints, survivors, mode='restart'):
 
 
 def assign_prefill_balanced(checkpoints, survivors, mode='restart'):
-    """按扣除 READY CPU 前缀后的重算量，从长到短均衡分配。
+    """按恢复输入长度从长到短分配给新增负载最小的实例，返回分配表。
 
     长度优先只决定目标，分配完成后恢复源顺序，避免把长请求强制排到目标队首。
     """
     rows, assigned = _prepare(checkpoints, survivors, mode)
-    costs = {row['recovery_id']: row['prefill_tokens']-_available_prefix_tokens(row, mode)[0]
-             for row in rows}
     # 只平衡新增恢复输入；将幸存实例原有负载都视为相同，而非实时读取 GPU 使用率。
     loads = dict.fromkeys(survivors, 0)
-    for row in sorted(rows, key=lambda r:(-costs[r['recovery_id']],r['_index'])):
+    for row in sorted(rows, key=lambda r:(-r['prefill_tokens'],r['_index'])):
         worker = min(survivors, key=lambda w:(loads[w],len(assigned[w]),survivors.index(w)))
-        cost = costs[row['recovery_id']]
-        assigned[worker].append(_place(row, worker, cost))
-        loads[worker] += cost
+        assigned[worker].append(_place(row, worker))
+        loads[worker] += row['prefill_tokens']
     rank = {r['recovery_id']:r['_index'] for r in rows}
     for items in assigned.values():
         items.sort(key=lambda r:rank[r['recovery_id']])
-    return assigned
-
-
-def _available_prefix_tokens(row, mode, cached_blocks=()):
-    """统计该请求实际 READY 的 CPU 前缀和目标 GPU 的连续命中，至少留一个 token 前向。"""
-    limit = max(0, (len(_input_tokens(row, mode)) - 1) // KV_BLOCK_TOKENS)
-    manifest = row.get('cpu_kv') or {}
-    refs = manifest.get('blocks')
-    cpu_blocks = 0
-    if refs is None:
-        # 后台预测只传 READY 连续长度，避免为排序反复构造整个块目录。
-        cpu_blocks = min(limit, len(manifest['slots']) if 'slots' in manifest else
-                         max(0, row.get('cpu_ready_prefix_tokens', 0))//KV_BLOCK_TOKENS)
-    else:
-        for ref in refs:
-            if ref['logical_block'] != cpu_blocks or cpu_blocks >= limit:
-                break
-            cpu_blocks += 1
-    gpu_blocks = 0
-    for key in row.get('recovery_block_keys', ())[:limit]:
-        if key not in cached_blocks:
-            break
-        gpu_blocks += 1
-    return cpu_blocks * KV_BLOCK_TOKENS, gpu_blocks * KV_BLOCK_TOKENS
-
-
-def assign_recompute_balanced(checkpoints, survivors, mode='resume', target_cached_blocks=None,
-                              source_submission_order=False):
-    """逐请求选择分配后累计缺失 token 最少的目标，并更新负载与后续可共享前缀。
-
-    CPU 仅使用故障时 READY 的完整前缀，GPU 命中来自目标故障快照。
-    已分配请求预期会形成新的可复用前缀；实际淘汰和分批执行仍由 vLLM 决定。
-    """
-    rows, assigned = _prepare(checkpoints, survivors, mode)
-    if source_submission_order:
-        rows.sort(key=lambda row: row['source_arrival_s'])
-    _index_prefixes(row['_tokens'] for row in rows)
-    caches = target_cached_blocks or {}
-    available = {row['recovery_id']: {
-        worker: _available_prefix_tokens(row, mode, caches.get(worker, ()))
-        for worker in survivors} for row in rows}
-    shared = {row['recovery_id']: dict.fromkeys(survivors, 0) for row in rows}
-    loads = dict.fromkeys(survivors, 0)
-    for index, row in enumerate(rows):
-        rid = row['recovery_id']
-        costs = {worker: row['prefill_tokens'] - max(*available[rid][worker], shared[rid][worker])
-                 for worker in survivors}
-        worker = min(survivors, key=lambda w: (loads[w] + costs[w], loads[w], len(assigned[w]),
-                                               survivors.index(w)))
-        loads[worker] += costs[worker]
-        cpu, gpu = available[rid][worker]
-        assigned[worker].append(_place(row, worker, costs[worker],
-            allocation_recompute_tokens=costs[worker], allocation_load_tokens=loads[worker],
-            cpu_prefix_tokens=cpu, target_prefix_tokens=gpu, assigned_prefix_tokens=shared[rid][worker]))
-        # 只更新当前目标，其他目标仍需独立恢复相同前缀。
-        for other in rows[index + 1:]:
-            oid = other['recovery_id']
-            shared[oid][worker] = max(shared[oid][worker], _shared_blocks(row['_tokens'], other['_tokens']))
     return assigned
 
 
@@ -250,27 +189,10 @@ def _shared_blocks(left, right):
     return max(0,length//KV_BLOCK_TOKENS*KV_BLOCK_TOKENS)
 
 
-def _group_ready_prefixes(group):
-    """计算同组一起加载后每个请求可用的 CPU 前缀，避免依赖字典序中的先后。
-
-    READY 块若被另一组员备份，也能在同一目标组内复用。字典序相邻 LCP 的
-    两次线性扫描即可传播可用范围；拆组后重新计算，不跨目标假设这份复用。
-    """
-    ready=[row.get('_cpu_prefix_tokens',0) for row in group]
-    if any(ready):
-        for index in range(1,len(group)):
-            shared=_shared_blocks(group[index-1]['_tokens'],group[index]['_tokens'])
-            ready[index]=max(ready[index],min(ready[index-1],shared))
-        for index in range(len(group)-2,-1,-1):
-            shared=_shared_blocks(group[index+1]['_tokens'],group[index]['_tokens'])
-            ready[index]=max(ready[index],min(ready[index+1],shared))
-    return ready
-
-
 def _group_cost(group):
-    # 共享前缀和 CPU READY 区间可能重叠，取最大覆盖范围，不能相加扣减。
-    ready=_group_ready_prefixes(group)
-    return sum(len(row['_tokens'])-max(ready[index],0 if index==0 else
+    # group 按 token 字典序排列；相邻 LCP 可计算前缀树去重后的总计算量。
+    # 如两条 100-token 输入共享 64 tokens，估计为 100+36；真实命中仍看原生执行。
+    return sum(len(row['_tokens'])-(0 if index==0 else
                _shared_blocks(group[index-1]['_tokens'],row['_tokens']))
                for index,row in enumerate(group))
 
@@ -288,19 +210,17 @@ def _split_group(group):
 
 
 def assign_kv_aware(checkpoints, survivors, mode='restart', min_shared_tokens=16, split_factor=1.2):
-    """按真实 token 前缀分组，扣除 READY CPU 与组内共享后按剩余计算量均衡。
+    """按真实 token 前缀分组，估计组内去重 Prefill，再按组从重到轻均衡。
 
     输入为检查点及幸存 worker，返回 worker → 请求列表。过重的多成员组继续拆分；
-    上限为 max（最长请求的 CPU 缺失量，当前剩余总量/实例数）× split_factor。
-    拆组后重新估算共享收益，不读取幸存实例原负载，也不抵扣 PENDING 块。
+    上限为 max（最长请求，当前估计总量/实例数）× split_factor，拆组后重新估算。
+    此处只估计计算量，不计幸存实例原负载或 CPU 备份覆盖，不保证实际缓存命中。
     """
     if min_shared_tokens<16 or min_shared_tokens%KV_BLOCK_TOKENS:
         raise ValueError('min_shared_tokens must be a positive multiple of 16')
     if not 1 <= split_factor < float('inf'):
         raise ValueError('split_factor must be finite and at least 1')
     rows, assigned = _prepare(checkpoints,survivors,mode)
-    for row in rows:
-        row['_cpu_prefix_tokens']=_available_prefix_tokens(row,mode)[0]
     _index_prefixes(row['_tokens'] for row in rows)
     buckets = defaultdict(list)
     for row in rows:
@@ -323,7 +243,7 @@ def assign_kv_aware(checkpoints, survivors, mode='restart', min_shared_tokens=16
                                           r['_index'])))
     pending_cost = sum(-entry[0] for entry in pending)
     loads = dict.fromkeys(survivors,0)
-    largest = max((r['prefill_tokens']-r['_cpu_prefix_tokens'] for r in rows),default=0)
+    largest = max((r['prefill_tokens'] for r in rows),default=0)
     group_number = 0
     while pending:
         total = sum(loads.values())+pending_cost
@@ -339,11 +259,10 @@ def assign_kv_aware(checkpoints, survivors, mode='restart', min_shared_tokens=16
             continue
         group_id = f'G{group_number:04d}'
         group_number += 1
-        ready=_group_ready_prefixes(group)
         for index,row in enumerate(group):
             shared = 0 if index==0 else _shared_blocks(group[index-1]['_tokens'],row['_tokens'])
             # 字典序仅用于估算共享量；所有请求均直接入队，不建立放行依赖。
-            assigned[worker].append(_place(row,worker,len(row['_tokens'])-max(ready[index],shared),
+            assigned[worker].append(_place(row,worker,len(row['_tokens'])-shared,
                 recovery_group=group_id,group_position=index,shared_prefix_tokens=shared))
         loads[worker] += cost
     rank = {r['recovery_id']:r['_index'] for r in rows}
@@ -354,8 +273,7 @@ def assign_kv_aware(checkpoints, survivors, mode='restart', min_shared_tokens=16
 
 @cache_prefix_comparisons()
 def assign_recovery_requests(checkpoints,survivors,strategy='equal',mode='restart',
-                             min_shared_tokens=16,split_factor=1.2, target_cached_blocks=None,
-                             source_submission_order=False):
+                             min_shared_tokens=16,split_factor=1.2):
     """统一分配入口：按 strategy 返回 worker → 恢复请求列表。
 
     mode 决定是否把已生成 token 计入恢复输入；后续 waiting/未来流量单独转发。
@@ -364,9 +282,6 @@ def assign_recovery_requests(checkpoints,survivors,strategy='equal',mode='restar
         return assign_equal_count(checkpoints,survivors,mode)
     if strategy=='prefill-balanced':
         return assign_prefill_balanced(checkpoints,survivors,mode)
-    if strategy=='recompute-balanced':
-        return assign_recompute_balanced(checkpoints, survivors, mode, target_cached_blocks,
-                                          source_submission_order)
     if strategy=='kv-aware-no-balanced':
         rows, assigned = _prepare(checkpoints, survivors, mode)
         groups = {}
@@ -384,7 +299,7 @@ def assign_recovery_requests(checkpoints,survivors,strategy='equal',mode='restar
     raise ValueError(f'Unknown recovery scheduler: {strategy}')
 
 
-def _order_prefix_bundles(rows, tokens, rank, shared_first, mode='restart'):
+def _order_prefix_bundles(rows, tokens, rank, shared_first):
     """按组新增 Prefill/成员数选择下一组，估计平均首 token 收益。
 
     shared_first=True 强制共享组先于单请求；False 让短单请求也参与比较。
@@ -395,7 +310,6 @@ def _order_prefix_bundles(rows, tokens, rank, shared_first, mode='restart'):
         groups[row.get('recovery_group') or row['recovery_id']].append(row)
     ordered = []
     # base 只由已确定的全局队列更新；组内试排使用副本，不污染其他候选组。
-    cpu = {row['recovery_id']: _available_prefix_tokens(row, mode)[0] for row in rows}
     base = {row['recovery_id']:0 for row in rows}
     estimates = {}
     def estimate(items):
@@ -403,12 +317,11 @@ def _order_prefix_bundles(rows, tokens, rank, shared_first, mode='restart'):
         best = {row['recovery_id']:base[row['recovery_id']] for row in items}
         while pending:
             index = min(range(len(pending)),key=lambda i:(
-                len(tokens[pending[i]['recovery_id']])-max(cpu[pending[i]['recovery_id']],
-                                                         best[pending[i]['recovery_id']]),
+                len(tokens[pending[i]['recovery_id']])-best[pending[i]['recovery_id']],
                 rank[pending[i]['recovery_id']]))
             row = pending.pop(index)
             rid = row['recovery_id']
-            total += len(tokens[rid])-max(cpu[rid], best[rid])
+            total += len(tokens[rid])-best[rid]
             shared_values.append(best[rid])
             for other in pending:
                 oid = other['recovery_id']
@@ -421,14 +334,14 @@ def _order_prefix_bundles(rows, tokens, rank, shared_first, mode='restart'):
         for key in candidates:
             if key not in estimates:
                 estimates[key] = estimate(groups[key])
-        # CPU 备份与前面请求可提供的前缀取最大值，重叠区不能重复扣除。
+        # group-ratio 比较的是预计新增计算量/组员数，不是 CPU 备份占比。
         key = min(candidates,key=lambda key:(estimates[key][0]/len(groups[key]),estimates[key][0],
                                            min(rank[r['recovery_id']] for r in groups[key])))
         sequence = estimates[key][1]
         # 候选试排已经算出了每个位置的共享量，选中后直接记录，避免再扫一次全部请求对。
         for row,shared in zip(sequence,estimates[key][2]):
             row.update(queue_rank=len(ordered),shared_prefix_tokens=shared,
-                       estimated_prefill_tokens=len(tokens[row['recovery_id']])-max(cpu[row['recovery_id']],shared))
+                       estimated_prefill_tokens=len(tokens[row['recovery_id']])-shared)
             ordered.append(row)
         del groups[key]
         del estimates[key]
@@ -468,7 +381,7 @@ def order_recovery_requests(items, policy='source', mode='restart', local_group_
     def group(row):
         return row.get('recovery_group') or row['recovery_id']
     if policy in ('group-first','group-ratio'):
-        return _order_prefix_bundles(rows,tokens,rank,shared_first=policy=='group-first',mode=mode)
+        return _order_prefix_bundles(rows,tokens,rank,shared_first=policy=='group-first')
     if policy=='interleave':
         groups = defaultdict(deque)
         for row in rows:
@@ -491,8 +404,7 @@ def order_recovery_requests(items, policy='source', mode='restart', local_group_
         rid = row['recovery_id']
         shared = best[rid]
         row.update(queue_rank=len(ordered),shared_prefix_tokens=shared,
-                   estimated_prefill_tokens=len(tokens[row['recovery_id']])-max(
-                       shared, _available_prefix_tokens(row, mode)[0]))
+                   estimated_prefill_tokens=len(tokens[row['recovery_id']])-shared)
         ordered.append(row)
         # 新确定一个队列位置，仅比较它与剩余请求；不再重扫整个已排前缀集合。
         for other in rows:
@@ -509,78 +421,16 @@ def recovery_plan_config(survivors,strategy,mode,min_shared_tokens,split_factor,
 
 
 @cache_prefix_comparisons()
-def assign_fixed_prefix_requests(checkpoints, survivors, mode, previous_targets):
-    """固定旧请求的目标；新请求先找共享前缀最长的目标，再比较预计补算负载。
-
-    这里只预测故障后的归属，不读取幸存 GPU 的实时 APC。负载扣除 READY CPU
-    和本目标前序请求可提供的前缀，二者取最大值；相同长度按稳定顺序打破并列。
-    """
-    rows, assigned = _prepare(checkpoints, survivors, mode)
-    _index_prefixes(row['_tokens'] for row in rows)
-    local = {worker: [] for worker in survivors}
-    loads = dict.fromkeys(survivors, 0)
-
-    def shared_prefix(row, worker):
-        return max((_shared_blocks(old['_tokens'], row['_tokens'])
-                    for old in local[worker]), default=0)
-
-    def place(row, worker, shared, fixed, candidates=None):
-        cpu = _available_prefix_tokens(row, mode)[0]
-        cost = row['prefill_tokens'] - max(cpu, shared)
-        metadata = dict(placement_fixed=fixed, placement_prefix_tokens=shared,
-                        placement_load_before=loads[worker])
-        if candidates is not None:
-            metadata['placement_candidates'] = candidates
-        assigned[worker].append(_place(row, worker, cost, **metadata))
-        loads[worker] += cost
-        local[worker].append(row)
-
-    # 先登记所有仍活跃的旧请求，再接纳新请求，避免输入顺序影响旧目标的可见性。
-    for row in rows:
-        worker = previous_targets.get(row['request_id'])
-        if worker is not None:
-            if worker not in assigned:
-                raise ValueError('A fixed request targets an unavailable survivor')
-            place(row, worker, shared_prefix(row, worker), True)
-    for row in rows:
-        if row['request_id'] in previous_targets:
-            continue
-        prefixes = {worker: shared_prefix(row, worker) for worker in survivors}
-        candidates = [[worker, prefixes[worker], loads[worker]] for worker in survivors]
-        worker = min(survivors, key=lambda w: (-prefixes[w], loads[w],
-                     len(assigned[w]), survivors.index(w)))
-        place(row, worker, prefixes[worker], False, candidates)
-    # 分卡规则不改变 source 的定义；卡内排序仍交给原来的排队函数。
-    rank = {row['request_id']: row['_index'] for row in rows}
-    for items in assigned.values():
-        items.sort(key=lambda row: rank[row['request_id']])
-    return assigned
-
-
-@cache_prefix_comparisons()
 def build_recovery_queues(checkpoints, survivors, strategy, mode, min_shared_tokens,
-                          split_factor, order, source_submission_order=False, target_cached_blocks=None,
-                          fixed_targets=None):
+                          split_factor, order, source_submission_order=False):
     """在线预测和实际故障派发使用同一份分卡、排队实现。"""
-    assigned = (assign_recovery_requests(checkpoints, survivors, strategy, mode,
-                                         min_shared_tokens, split_factor,
-                                         target_cached_blocks, source_submission_order)
-                if fixed_targets is None else
-                assign_fixed_prefix_requests(checkpoints, survivors, mode, fixed_targets))
+    assigned = assign_recovery_requests(checkpoints, survivors, strategy, mode,
+                                        min_shared_tokens, split_factor)
     if order == 'source' and source_submission_order:
         for items in assigned.values():
             items.sort(key=lambda row: row['source_arrival_s'])
-    queues = {worker: order_recovery_requests(rows, order, mode, min_shared_tokens)
-              for worker, rows in assigned.items()}
-    if strategy == 'recompute-balanced':
-        # 排队策略可能改变顺序。保留分配时的负载，另外按最终队列记录预计实际 Prefill。
-        for worker, rows in queues.items():
-            for row in rows:
-                cpu, gpu = _available_prefix_tokens(row, mode, (target_cached_blocks or {}).get(worker, ()))
-                saved = max(cpu, gpu, row['shared_prefix_tokens'])
-                row.update(shared_prefix_tokens=saved,
-                           estimated_prefill_tokens=row['prefill_tokens'] - saved)
-    return queues
+    return {worker: order_recovery_requests(rows, order, mode, min_shared_tokens)
+            for worker, rows in assigned.items()}
 
 
 def recovery_input_digest(checkpoints,mode,source_submission_order=False):
@@ -597,8 +447,7 @@ def recovery_input_digest(checkpoints,mode,source_submission_order=False):
 
 
 _PLAN_FIELDS = ('prefill_tokens','estimated_prefill_tokens','recovery_group',
-                'group_position','shared_prefix_tokens','queue_rank', 'placement_fixed',
-                'placement_prefix_tokens','placement_load_before','placement_candidates')
+                'group_position','shared_prefix_tokens','queue_rank')
 
 
 def make_recovery_plan(checkpoints,queues,**config):
@@ -614,9 +463,6 @@ def make_recovery_plan(checkpoints,queues,**config):
 
 def reuse_recovery_plan(plan,checkpoints,**config):
     """配置和有序输入匹配才复用；始终绑定故障时的新检查点，否则返回 None 重算。"""
-    # 此策略依赖故障时 READY 目录与目标 APC，不能复用较早输入相同但缓存不同的计划。
-    if config['strategy'] == 'recompute-balanced':
-        return None
     if not plan or plan.get('schema_version')!=1 or plan.get('config')!=config:
         return None
     if (plan.get('request_ids')!=[row['request_id'] for row in checkpoints]
@@ -648,98 +494,6 @@ def reuse_recovery_plan(plan,checkpoints,**config):
                 recovery_id=f"REC0_{checkpoint['request_id']}_{index:05d}",target_worker=worker,
                 **{k:metadata[k] for k in _PLAN_FIELDS if k in metadata}))
     return assigned if len(seen)==len(checkpoints) else None
-
-
-@cache_prefix_comparisons()
-def restore_completed_recovery_plan(plan, checkpoints, *, placement_policy='replan', **config):
-    """保留已完成备份计划的目标和相对顺序，绑定故障时进度；新请求按策略追加。
-
-    已结束请求从旧计划移除。输入增长、备份区间变化都只更新成本，不重新排队。
-    没有完成计划时，所有故障请求都作为新增请求处理，不运行原调度器重新规划。
-    """
-    survivors, mode = config['survivors'], config['mode']
-    rows, assigned = _prepare(checkpoints, survivors, mode)
-    _index_prefixes(row['_tokens'] for row in rows)
-    current = {row['request_id']: row for row in rows}
-    if len(current) != len(rows):
-        raise ValueError('Duplicate request IDs at fault')
-    retained = set()
-    if plan is not None:
-        if plan.get('schema_version') != 1 or plan.get('config') != config:
-            raise ValueError('Completed backup plan has different recovery settings')
-        if set(plan['queues']) != set(survivors):
-            raise ValueError('Completed backup plan has different survivors')
-        seen = set()
-        for worker in survivors:
-            for metadata in plan['queues'][worker]:
-                index = metadata['cohort_index']
-                if type(index) is not int or not 0 <= index < len(plan['request_ids']) or index in seen:
-                    raise ValueError('Invalid request coverage in completed backup plan')
-                seen.add(index)
-                rid = plan['request_ids'][index]
-                if rid not in current:
-                    continue
-                row = current[rid]
-                fields = {key: metadata[key] for key in ('recovery_group', 'group_position') if key in metadata}
-                assigned[worker].append(_place(row, worker, **fields))
-                retained.add(rid)
-        if len(seen) != len(plan['request_ids']):
-            raise ValueError('Incomplete request coverage in completed backup plan')
-
-    def account(items):
-        load = 0
-        previous = []
-        for position, row in enumerate(items):
-            shared = max((_shared_blocks(row['_tokens'], old) for old in previous), default=0)
-            cpu = _available_prefix_tokens(row, mode)[0]
-            cost = row['prefill_tokens'] - max(cpu, shared)
-            row.update(queue_rank=position, shared_prefix_tokens=shared,
-                       estimated_prefill_tokens=cost)
-            if config['strategy']=='recompute-balanced':
-                row.update(cpu_prefix_tokens=cpu,target_prefix_tokens=0,assigned_prefix_tokens=shared,
-                           allocation_recompute_tokens=cost,allocation_load_tokens=load+cost)
-            previous.append(row['_tokens'])
-            load += cost
-        return load
-
-    # _place 不保留内部输入缓存；只在本次恢复校验中临时补上，返回前删除。
-    for items in assigned.values():
-        for row in items:
-            row['_tokens'] = current[row['request_id']]['_tokens']
-    loads = {worker: account(items) for worker, items in assigned.items()}
-    missing = [row for row in rows if row['request_id'] not in retained]
-    costs = {row['request_id']: row['prefill_tokens']-_available_prefix_tokens(row, mode)[0]
-             for row in missing}
-    added = {worker: [] for worker in survivors}
-    if placement_policy=='fixed-prefix':
-        targets = dict((plan or {}).get('fixed_targets', {}))
-        targets.update({row['request_id']: worker for worker, items in assigned.items() for row in items})
-        predicted = assign_fixed_prefix_requests(checkpoints, survivors, mode, targets)
-        for worker, items in predicted.items():
-            for item in items:
-                if item['request_id'] not in retained:
-                    added[worker].append(current[item['request_id']])
-    elif config['strategy']=='equal':
-        # DejaVu 延续旧计划的轮询位置；已结束请求不倒退游标，不比较重算量。
-        pending=sorted(missing,key=lambda row: row['source_arrival_s']
-                       if config.get('source_submission_order') else row['_index'])
-        offset=len(plan['request_ids']) if plan is not None else 0
-        for index,row in enumerate(pending):
-            added[survivors[(offset+index)%len(survivors)]].append(row)
-    else:
-        for row in sorted(missing, key=lambda row: (-costs[row['request_id']], row['_index'])):
-            worker = min(survivors, key=lambda w: (loads[w], len(assigned[w])+len(added[w]), survivors.index(w)))
-            added[worker].append(row)
-            loads[worker] += costs[row['request_id']]
-    for worker, items in assigned.items():
-        # 分卡只决定新请求去哪里；目标队尾中的新请求保持源顺序。
-        for row in sorted(added[worker], key=lambda row: (
-                row['source_arrival_s'] if config.get('source_submission_order') else row['_index'])):
-            items.append(dict(_place(row, worker), _tokens=row['_tokens']))
-        account(items)
-        for row in items:
-            del row['_tokens']
-    return assigned
 
 
 def forwarding_assignment(waiting, future, survivors):
