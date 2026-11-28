@@ -496,6 +496,105 @@ def reuse_recovery_plan(plan,checkpoints,**config):
     return assigned if len(seen)==len(checkpoints) else None
 
 
+def _completed_cpu_prefix_tokens(row, mode):
+    """故障追加时读取READY连续CPU前缀；不参与旧版正常预规划。"""
+    limit = max(0, (len(_input_tokens(row, mode)) - 1) // KV_BLOCK_TOKENS)
+    manifest = row.get('cpu_kv') or {}
+    refs = manifest.get('blocks')
+    cpu_blocks = 0
+    if refs is None:
+        # 兼容仅记录连续READY长度的检查点，不把PENDING或非连续后段算入。
+        cpu_blocks = min(limit, len(manifest['slots']) if 'slots' in manifest else
+                         max(0, row.get('cpu_ready_prefix_tokens', 0))//KV_BLOCK_TOKENS)
+    else:
+        for ref in refs:
+            if ref['logical_block'] != cpu_blocks or cpu_blocks >= limit:
+                break
+            cpu_blocks += 1
+    return cpu_blocks * KV_BLOCK_TOKENS
+
+
+@cache_prefix_comparisons()
+def restore_completed_recovery_plan(plan, checkpoints, **config):
+    """保留已完成备份计划的目标和相对顺序，绑定故障时进度；新请求按策略追加。
+
+    已结束请求从旧计划移除。输入增长、备份区间变化都只更新成本，不重新排队。
+    没有完成计划时，所有故障请求都作为新增请求处理，不运行原调度器重新规划。
+    """
+    survivors, mode = config['survivors'], config['mode']
+    rows, assigned = _prepare(checkpoints, survivors, mode)
+    _index_prefixes(row['_tokens'] for row in rows)
+    current = {row['request_id']: row for row in rows}
+    if len(current) != len(rows):
+        raise ValueError('Duplicate request IDs at fault')
+    retained = set()
+    if plan is not None:
+        if plan.get('schema_version') != 1 or plan.get('config') != config:
+            raise ValueError('Completed backup plan has different recovery settings')
+        if set(plan['queues']) != set(survivors):
+            raise ValueError('Completed backup plan has different survivors')
+        seen = set()
+        for worker in survivors:
+            for metadata in plan['queues'][worker]:
+                index = metadata['cohort_index']
+                if type(index) is not int or not 0 <= index < len(plan['request_ids']) or index in seen:
+                    raise ValueError('Invalid request coverage in completed backup plan')
+                seen.add(index)
+                rid = plan['request_ids'][index]
+                if rid not in current:
+                    continue
+                row = current[rid]
+                fields = {key: metadata[key] for key in ('recovery_group', 'group_position') if key in metadata}
+                assigned[worker].append(_place(row, worker, **fields))
+                retained.add(rid)
+        if len(seen) != len(plan['request_ids']):
+            raise ValueError('Incomplete request coverage in completed backup plan')
+
+    def account(items):
+        load = 0
+        previous = []
+        for position, row in enumerate(items):
+            shared = max((_shared_blocks(row['_tokens'], old) for old in previous), default=0)
+            cpu = _completed_cpu_prefix_tokens(row, mode)
+            cost = row['prefill_tokens'] - max(cpu, shared)
+            row.update(queue_rank=position, shared_prefix_tokens=shared,
+                       estimated_prefill_tokens=cost)
+            previous.append(row['_tokens'])
+            load += cost
+        return load
+
+    # _place 不保留内部输入缓存；只在本次恢复校验中临时补上，返回前删除。
+    for items in assigned.values():
+        for row in items:
+            row['_tokens'] = current[row['request_id']]['_tokens']
+    loads = {worker: account(items) for worker, items in assigned.items()}
+    missing = [row for row in rows if row['request_id'] not in retained]
+    costs = {row['request_id']: row['prefill_tokens']-_completed_cpu_prefix_tokens(row, mode)
+             for row in missing}
+    added = {worker: [] for worker in survivors}
+    if config['strategy']=='equal':
+        # DejaVu 延续旧计划的轮询位置；已结束请求不倒退游标，不比较重算量。
+        pending=sorted(missing,key=lambda row: row['source_arrival_s']
+                       if config.get('source_submission_order') else row['_index'])
+        offset=len(plan['request_ids']) if plan is not None else 0
+        for index,row in enumerate(pending):
+            added[survivors[(offset+index)%len(survivors)]].append(row)
+    else:
+        for row in sorted(missing, key=lambda row: (-costs[row['request_id']], row['_index'])):
+            worker = min(survivors, key=lambda w: (loads[w], len(assigned[w])+len(added[w]), survivors.index(w)))
+            added[worker].append(row)
+            loads[worker] += costs[row['request_id']]
+    for worker, items in assigned.items():
+        # 分卡只决定新请求去哪里；目标队尾中的新请求保持源顺序。
+        for row in sorted(added[worker], key=lambda row: (
+                row['source_arrival_s'] if config.get('source_submission_order') else row['_index'])):
+            items.append(dict(_place(row, worker), _tokens=row['_tokens']))
+        account(items)
+        for row in items:
+            del row['_tokens']
+    return assigned
+
+
 def forwarding_assignment(waiting, future, survivors):
     """按原到达时间转发源 waiting 和未来流量，返回 worker → 转发请求列表。
 

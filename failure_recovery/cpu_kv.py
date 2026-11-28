@@ -1244,6 +1244,8 @@ class SourceKVBackup:
         self.prediction_calls=0
         self.prediction_ms=0.
         self.recovery_plan=None
+        self.completed_recovery_plan=None
+        self.step=self.completed_step=self.forecast_step=0
         self.published_plan_version=0
         self.selected,self.owners={},{}
         self.prefix_rows = None  # 上次选块使用的各请求候选页表。
@@ -1505,11 +1507,20 @@ class SourceKVBackup:
         return operations
 
     def take_recovery_plan(self, ids):
-        """每个版本只发布一次；把原生 ID 转为父进程/故障检查点使用的公开 ID。"""
-        if self.recovery_plan is None or self.recovery_plan['version']==self.published_plan_version:
+        """选中块全部 READY 后才发布计划，版本绑定完成保护的 Step。"""
+        if (self.recovery_plan is None or self.jobs
+                or (self.policy!='full' and len(self.index.entries)!=len(self.selected))):
             return None
-        plan=dict(self.recovery_plan,request_ids=[ids[rid] for rid in self.recovery_plan['request_ids']])
+        self.completed_step=self.step
+        # 同一预测只发送一次；最新完成 Step 在故障冻结时写入，避免每步重发整张计划。
+        version=self.recovery_plan['version']
+        if version<=self.published_plan_version:
+            return None
+        plan=dict(self.recovery_plan,version=version,backup_step=self.step,
+                  forecast_step=self.forecast_step,
+                  request_ids=[ids[rid] for rid in self.recovery_plan['request_ids']])
         self.published_plan_version=plan['version']
+        self.completed_recovery_plan=plan
         return plan
 
     @profile_phase('backup_poll')
@@ -1556,8 +1567,20 @@ class SourceKVBackup:
         """
         if self.frozen:
             return
+        self.step+=1
         begin = time.perf_counter()
         scheduler = self.transfer.scheduler
+        plan_requests=getattr(scheduler,'group_plan_inputs',scheduler.running)
+        if (self.queue_config and plan_requests and (self.recovery_plan is None
+                or self.step-self.forecast_step>=GROUP_PLAN_REFRESH_STEPS)):
+            started=time.perf_counter()
+            with self.profiler.stage('backup_queue_prediction'):
+                order,groups,plan=predict_backup_queues(plan_requests,**self.queue_config,return_plan=True)
+            self.prediction_ms+=1000*(time.perf_counter()-started)
+            self.prediction_calls+=1
+            self.forecast_step=self.step
+            self.recovery_plan=dict(plan,version=self.prediction_calls)
+            self.prediction_cache=(None,order,groups)
         # GPU 原生 Hash 带 KV 组号，源选块和目标识别必须使用相同键。
         from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
         with self.profiler.stage('candidate_scan'):
@@ -1687,13 +1710,9 @@ class SourceKVBackup:
             requests = scheduler.requests.values() if self.policy == 'request-fifo' else running
             result = choose_backup_blocks(candidates, self.index.capacity, self.policy,
                 requests, running, self.queue_config, getattr(self, 'prediction_cache', None), self.profiler,
-                plan_requests=getattr(scheduler, 'group_plan_inputs', running),
+                plan_requests=None,  # 本步预测已在submit完成，选块复用同一计划。
                 candidate_rows=self.prefix_rows if hasattr(scheduler, 'group_plan_inputs') else None)
             self.prediction_cache = result['prediction_cache']
-            if result['plan'] is not None:
-                self.prediction_calls+=1
-                self.recovery_plan=dict(result['plan'],version=self.prediction_calls)
-                self.prediction_ms+=result['prediction_ms']
             selected,owners=result['selected'],result['owners']
         if owners!=self.owners:
             self.dirty=True
@@ -1740,6 +1759,8 @@ class SourceKVBackup:
         fault_slots={block['cpu_slot'] for checkpoint in requests.values() for block in checkpoint['blocks']}
         self.manifest_freeze_ms=1000*(time.perf_counter()-started)
         return dict(requests=requests,signature=self.transfer.signature,epoch=getattr(self.transfer,'epoch',None),
+            recovery_plan=(dict(self.completed_recovery_plan,backup_step=self.completed_step)
+                           if self.completed_recovery_plan is not None else None),
             slot_directory=self.index.directory(),
             stats=self.stats(len(fault_slots)))
 
@@ -1803,6 +1824,7 @@ class BackgroundKVBackup:
         self.progress = (0, 0, 0)  # 已发布 Step、READY 字节、实际完成 D2H 字节。
         self.active_snapshot = None
         self.group_plan_step = 0
+        self.completed_recovery_plan = None
         self.foreground_requests = transfer.scheduler.requests
         pool = SimpleNamespace(touch=lambda blocks: None, free_blocks=lambda blocks: None)
         manager = SimpleNamespace(block_pool=pool,
@@ -1939,8 +1961,9 @@ class BackgroundKVBackup:
         changes, leases = {}, []
         retired, new_blocks = [], []
         running = {r.request_id: r for r in scheduler.running}
-        group_policy = self.core.policy == 'group-prefix-queue'
-        track_progress = self.core.policy not in ('prefix-first', 'group-prefix-queue')
+        # FIFO等方法也生成可完成绑定的预测；原始分卡/排序成本仍按legacy计算。
+        group_policy = self.core.queue_config is not None
+        track_progress = self.core.policy != 'prefix-first' and not group_policy
         for rid in states.keys() - scheduler.requests.keys():
             lease = states.pop(rid).lease
             if lease is not None and lease.users:
@@ -2140,7 +2163,8 @@ class BackgroundKVBackup:
                     start_block=0, end_block=0, unpublished_ready_blocks=0, version=1)
                 self.core.versions[rid] = 1
         self.snapshot_scheduler.running = [requests[rid] for rid in snapshot['running']]
-        if self.core.policy == 'group-prefix-queue':
+        self.core.step=snapshot['step']-1
+        if self.core.queue_config is not None:
             plan_inputs = snapshot['plan_inputs']
             step = snapshot['step']
             if plan_inputs and (not self.group_plan_step or step - self.group_plan_step >= GROUP_PLAN_REFRESH_STEPS):
@@ -2151,7 +2175,9 @@ class BackgroundKVBackup:
 
     def _publish(self):
         updates = self.core.updates(self.ids)
-        plan = self.core.take_recovery_plan(self.ids)
+        # 失效目录可能在选块中途发布，此时不能把未提交完的新计划标成完成。
+        prepared = self.core.step<=self.processed_step
+        plan = self.core.take_recovery_plan(self.ids) if prepared else None
         stats, profile = self.core.stats(), self.background_profile.snapshot()
         with self.gate:
             if self.stopped.is_set():
@@ -2170,11 +2196,13 @@ class BackgroundKVBackup:
                     value = update
                     self.visible[rid] = dict(value,
                         blocks_by_position={b['logical_block']: b for b in value['blocks']})
+            if plan is not None:
+                self.completed_recovery_plan=plan
             self.last_stats, self.last_profile = stats, profile
             # 选中的 KV 完全没变时，不需要重复 D2H；这一版保护仍然已经完成。
             complete=(not self.core.jobs and (self.core.policy=='full'
                       or len(self.core.index.entries)==len(self.core.selected)))
-            if complete:
+            if complete and prepared:
                 self.completed_step=max(self.completed_step,self.processed_step)
                 for rid in self.snapshot_scheduler.requests:
                     if rid in self.visible and self.visible[rid]['blocks_by_position']:
@@ -2312,6 +2340,8 @@ class BackgroundKVBackup:
             directory = {str(b['cpu_slot']): {k:b[k] for k in ('cpu_slot','generation','block_key')}
                          for value in requests.values() for b in value['blocks']}
             return dict(requests=requests, signature=self.transfer.signature,
+                recovery_plan=(dict(self.completed_recovery_plan,backup_step=self.completed_step)
+                               if self.completed_recovery_plan is not None else None),
                 epoch=self.transfer.epoch, slot_directory=directory,
                 stats=self.stats(len(directory)))
 

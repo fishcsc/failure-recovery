@@ -579,8 +579,7 @@ class FailureRunner:
         # manifest/normal/recovered 用稳定的公开 ID；internal_ids 将原生 ID 映射回来。
         # recovery_order 保存原生 ID，因它直接用于操作 vLLM 队列。
         self.internal_ids, self.normal, self.recovered, self.recovery_order = {}, {}, {}, []
-        self.backup_arrivals = ({} if getattr(args, 'backup_policy', None) == 'group-prefix-queue'
-                                and args.recovery_order == 'source'
+        self.backup_arrivals = ({} if args.recovery_order == 'source'
                                 and getattr(args, 'source_submission_order', False) else None)
         with self.profiler.stage('replay_setup'):
             self.journal = PrefailureReplay(self.context,self.worker)
@@ -968,6 +967,7 @@ class FailureRunner:
             before['cpu_backup'] = self.cpu_snapshot['stats']
             before['cpu_directory'] = self.cpu_snapshot.get('slot_directory',{})
             before['cpu_epoch'] = self.cpu_snapshot.get('epoch')
+            before['cpu_recovery_plan'] = self.cpu_snapshot.get('recovery_plan')
         if self.worker == 0:
             before['waiting_requests'] = [dict(self.manifest[rid], arrival_s=self.normal[rid]['arrival_s'],
                 source_generated_tokens=self.normal[rid]['last_tokens']) for rid in waiting]

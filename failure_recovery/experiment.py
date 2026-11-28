@@ -24,7 +24,7 @@ from .report import (FAILURE_REPORT_FILES as RESULT_FILES,
     initialize_results, compact_record, metric_summary, observation_summary,
     _failure_number, percentile)
 from .scheduling import (build_recovery_queues, forwarding_assignment,
-                        recovery_plan_config,reuse_recovery_plan)
+                        recovery_plan_config,reuse_recovery_plan,restore_completed_recovery_plan)
 
 
 def experiment_config(args, engines=()):
@@ -74,7 +74,7 @@ class FailureCoordinator:
     @staticmethod
     def public_snapshot(snapshot):
         omitted = {'checkpoints', 'waiting_requests', 'future_requests', 'latencies', 'wall_latencies', 'scheduler_running_ids',
-                   'source_indices', 'source_lines', 'scheduled_ids', 'kind','cpu_directory','stopped_monotonic_s',
+                   'source_indices', 'source_lines', 'scheduled_ids', 'kind','cpu_directory','cpu_recovery_plan','stopped_monotonic_s',
                    'normal_step_samples'}
         row = {k: v for k, v in snapshot.items() if k not in omitted}
         row['requests'] = [compact_record(r) for r in row.get('requests', [])]
@@ -190,7 +190,7 @@ class FailureCoordinator:
     def dispatch(self):
         """四份快照齐备后，校验 CPU 检查点并分配故障请求。
 
-        优先复用配置及输入匹配的预测计划，否则分配并排序；发送任务并保存调度报告。
+        有备份时沿用冻结目录绑定的完成计划，仅追加遗漏请求；无备份时使用旧调度。
         """
         source = self.snapshots[0]
         failure_s = max(s['time_s'] for s in self.snapshots.values())
@@ -233,18 +233,27 @@ class FailureCoordinator:
         config=recovery_plan_config(list(range(1,self.args.instances)),self.args.recovery_scheduler,
             self.args.recovery_mode,self.args.kv_min_shared_tokens,self.args.kv_split_factor,
             self.args.recovery_order,getattr(self.args,'source_submission_order',False))
-        self.assignments=reuse_recovery_plan(self.recovery_plan,checkpoints,**config)
-        plan_reused=self.assignments is not None
-        if not plan_reused:
-            # 没有预测或输入已改变才重算；CPU 备份覆盖不参与分配/排序。
-            self.assignments = build_recovery_queues(checkpoints, **config)
+        completed_plan=None
+        if getattr(self.args,'cpu_kv_backup_gb',0):
+            # 冻结目录与已完成保护计划同源；忽略管道中可能更新但未完成的预测。
+            completed_plan=source.get('cpu_recovery_plan')
+            self.assignments=restore_completed_recovery_plan(completed_plan,checkpoints,**config)
+            plan_reused=completed_plan is not None
+        else:
+            # 无备份时保持legacy的原始分卡和排序。
+            self.assignments=build_recovery_queues(checkpoints,**config)
+            plan_reused=False
         scheduling_ms=1000*(time.perf_counter()-schedule_started)
         self.forwarding = forwarding_assignment(source['waiting_requests'], source['future_requests'], list(self.assignments))
         if {r['original_request_id'] for items in self.forwarding.values() for r in items} & set(source['running_ids']):
             raise RuntimeError('Forwarded traffic overlaps the running recovery cohort')
         self.plan = dict(status='scheduled', failed_worker=0, failed_gpu=self.args.gpus[0],
             recovery_plan_reused=plan_reused,recovery_scheduling_ms=scheduling_ms,
-            recovery_plan_version=self.recovery_plan['version'] if plan_reused else None,
+            recovery_plan_version=completed_plan['version'] if plan_reused else None,
+            recovery_plan_backup_step=completed_plan.get('backup_step') if completed_plan else None,
+            recovery_plan_new_requests=(sum(r['request_id'] not in set(completed_plan['request_ids'])
+                for r in checkpoints) if completed_plan else len(checkpoints)
+                if getattr(self.args,'cpu_kv_backup_gb',0) else 0),
             recovery_protocol='running_priority_and_forward_all_v3', latency_measurement=self.args.latency_measurement,
             source_trace=self.args.trace, survivor_trace=self.args.survivor_trace,
             recovery_cache_policy=self.args.recovery_cache_policy, recovery_mode=self.args.recovery_mode,

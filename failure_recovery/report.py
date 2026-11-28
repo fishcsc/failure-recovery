@@ -293,8 +293,14 @@ def failure_markdown(name, data):
         order = data.get('recovery_order','source')
         parts.append(f'目标实例内队列顺序：`{order}`；全部请求直接入队，无外层组内等待。')
         if 'recovery_plan_reused' in data:
-            method = (f"复用故障前预测计划（版本 {data['recovery_plan_version']}）"
+            method = (f"复用已完成备份计划（版本 {data['recovery_plan_version']}）"
                       if data['recovery_plan_reused'] else '故障时计算恢复计划')
+            if not data['recovery_plan_reused'] and data.get('recovery_plan_new_requests',0):
+                method='没有完成计划，全部按新请求追加规则分配'
+            if data.get('recovery_plan_backup_step') is not None:
+                method+=f"，完成保护Step {data['recovery_plan_backup_step']}"
+            if 'recovery_plan_new_requests' in data:
+                method+=f"，队尾新增 {data['recovery_plan_new_requests']} 个请求"
             parts.append(f"计划来源：{method}；故障时校验/计算耗时："
                          f"{number(data['recovery_scheduling_ms'])} ms。")
         if data.get('recovery_cache_policy')=='shared':

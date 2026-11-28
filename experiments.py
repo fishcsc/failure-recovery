@@ -237,7 +237,8 @@ def build_args(cli):
 
 def write_reports(out, state):
     config = state['config']
-    head = (f"{config['dataset']} / {config['experiment']}，GPU {config['gpus']}，"
+    head = ("运行版本 legacy_v2，正常预规划沿用旧成本，故障绑定完成计划。\n\n"
+            f"{config['dataset']} / {config['experiment']}，GPU {config['gpus']}，"
             f"源 {config['source_qps']} QPS，背景每卡 {config['background_qps']} QPS。\n\n"
             f"状态：**{state['status']}**；恢复完成 {len(state['results'])}/{state['planned']}；"
             f"异常 {len(state['errors'])}；当前 {state['current']}。\n\n")
@@ -305,7 +306,7 @@ def run_matrix(cli, args, requests, arrivals, modes):
     text = model.get('text_config') or model
     block_bytes = 16*2*2*text['num_hidden_layers']*text['num_key_value_heads']*text.get(
         'head_dim', text['hidden_size']//text['num_attention_heads'])
-    config = dict(dataset=cli.dataset, experiment=cli.experiment, gpus=cli.gpus,
+    config = dict(runtime_variant='legacy_v2',dataset=cli.dataset, experiment=cli.experiment, gpus=cli.gpus,
         model=str(cli.model), source_qps=args.source_qps, background_qps=args.survivor_qps,
         scenes=cli.scenes, modes=modes, pool_policy=cli.pool_policy, seed=cli.seed,
         cli={k: str(v) if isinstance(v, Path) else v for k, v in vars(cli).items() if k != 'frozen'},

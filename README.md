@@ -1,26 +1,22 @@
-# 四卡A6000故障恢复实验：旧实验版 legacy
+# 四卡A6000故障恢复实验：legacy_v2
 
-此分支保留**旧SQuALITY实验算法**，来源为 `squality_overview_fault_only_20261122_113339_runtime` 冻结代码。它与11月21日实验2的 `scheduling.py` 和 `cpu_kv.py` 完全一致，同时包含11月22日的LMCache接入与故障点校验。不是11月3日32B迁移包，也不是更早的串行备份版。
+基于 [legacy](https://github.com/fishcsc/failure-recovery/tree/legacy) 的独立变体。只加入完成备份计划绑定、故障遗漏请求队尾追加，以及三种方法的正常预规划。保留旧分卡/拆组/group-ratio成本口径、共享组两阶段选块和reselect替换。
 
-新版位于 [`current`](https://github.com/fishcsc/failure-recovery/tree/current) / [`main`](https://github.com/fishcsc/failure-recovery/tree/main)。完整差异见 [两版说明](docs/VERSIONS.md)。本分支保持旧算法，移植入口仅用于在amax407组织同样的overview、实验1、实验2。
+| 行为 | legacy_v2 |
+| --- | --- |
+| 正常预规划 | DejaVu、Lumen、Ours有备份时都约每16步生成计划，仍使用旧成本，不抵扣CPU |
+| 故障计划 | 采用冻结READY目录内绑定的完成计划，旧请求分卡及相对顺序保持 |
+| 遗漏请求 | DejaVu延续轮询；Lumen/Ours按当前缺失量均衡，追加到已有队尾 |
+| 备份池 | 保留legacy的reselect，允许主动替换，不加入retain-active |
+| 备份流水线 | 保留legacy的后台异步与前台引用管理，不增加逐Step同步等待 |
 
-## 核心区别
-
-| 项目 | 此旧版 | 新版 |
-| --- | --- | --- |
-| balanced分卡 | 完整恢复输入，不扣CPU备份 | 扣READY CPU前缀 |
-| KV组分卡/拆组 | 考虑前缀共享，不扣CPU备份 | 同时考虑CPU与共享 |
-| group-ratio排序 | 只考虑前序共享 | 同时考虑READY CPU |
-| 故障计划 | 输入精确匹配才复用，失配则重算 | 绑定完成保护计划，仅追加新请求 |
-| 备份替换 | 原有reselect，可主动替换 | 支持reselect/retain-active，迁移默认retain |
-
-两版都使用后台异步备份，不能把此对照解释为“串行与并行”。如果只研究调度改动，新版加 `--pool-policy reselect`，使池替换口径一致。此旧版不支持retain。
+“追加时按缺失量”只适用于故障时遗漏的新请求及其目标负载估计，不会把正常预规划的分卡/排序改成current的CPU-aware算法。详见 [legacy_v2流程与边界](docs/LEGACY_V2.md)、[三版比较](docs/VERSIONS.md)。
 
 ## 在amax407准备
 
 ```bash
-git clone --branch legacy https://github.com/fishcsc/failure-recovery.git failure-recovery-legacy
-cd failure-recovery-legacy
+git clone --branch legacy_v2 https://github.com/fishcsc/failure-recovery.git failure-recovery-legacy_v2
+cd failure-recovery-legacy_v2
 cp config.env.example config.env
 # Python和模型路径已填好，只需补充LEGACY_PACKAGE旧迁移包的实际解压路径
 set -a
@@ -43,7 +39,7 @@ LMCache与新版复用同一环境。未安装时 `bash scripts/install_lmcache.
 "$BENCH_PYTHON" -m unittest discover -s tests -v
 bash scripts/run.sh preflight --lmcache off
 bash scripts/run.sh preflight --lmcache on
-bash scripts/run.sh smoke --output runs/legacy_smoke_001
+bash scripts/run.sh smoke --output runs/legacy_v2_smoke_001
 ```
 
 Smoke用真实模型，检查实际加载CPU KV、同现场精确进度、全部恢复/转发完成，以及有/无备份续接token SHA256一致。目标GPU smoke仍需要在amax407执行，CPU测试不能代替它。
@@ -51,9 +47,9 @@ Smoke用真实模型，检查实际加载CPU KV、同现场精确进度、全部
 ## 正式运行
 
 ```bash
-bash scripts/run.sh overview --dataset squality --scenes 3 --output runs/legacy_overview_001
-bash scripts/run.sh experiment1 --dataset squality --scenes 3 --output runs/legacy_exp1_001
-bash scripts/run.sh experiment2 --dataset squality --scenes 3 --output runs/legacy_exp2_001
+bash scripts/run.sh overview --dataset squality --scenes 3 --output runs/legacy_v2_overview_001
+bash scripts/run.sh experiment1 --dataset squality --scenes 3 --output runs/legacy_v2_exp1_001
+bash scripts/run.sh experiment2 --dataset squality --scenes 3 --output runs/legacy_v2_exp2_001
 # ToolAgent只需将 --dataset squality 改为 --dataset toolagent
 ```
 
@@ -71,7 +67,7 @@ bash scripts/run.sh experiment2 --dataset squality --scenes 3 --output runs/lega
 
 ```bash
 # 将路径替换为目标机实际克隆位置
-tmux new-session -d -s corekv-legacy 'cd /实际路径/failure-recovery-legacy && bash scripts/run_all.sh all runs/legacy_formal_001 >legacy_formal_001.log 2>&1'
+tmux new-session -d -s corekv-legacy_v2 'cd /实际路径/failure-recovery-legacy_v2 && bash scripts/run_all.sh all runs/legacy_v2_formal_001 >legacy_v2_formal_001.log 2>&1'
 ```
 
 输出顶层仍是 `before_failure.md`、`failure_schedule.md`、`after_recovery.md`，各恢复组合保留同名逐请求/备份/分组/分卡/批次明细。`private` 保存代码快照、故障参考、环境和详细记录。正常吞吐/TTFT/TPOT独立在线测，不用回放时钟。TTFO是源停止到各请求首个新续接token。

@@ -1,5 +1,9 @@
-"""历史语义回归：不把新版CPU抵扣、完成计划绑定或retain策略混入旧版。"""
+"""历史语义回归：正常预规划保持旧成本；legacy_v2另行测试完成计划绑定。"""
 import copy
+import ast
+import hashlib
+import json
+from pathlib import Path
 import random
 import unittest
 
@@ -8,6 +12,15 @@ from failure_recovery.main import parse_args
 
 
 class LegacyAlgorithmTests(unittest.TestCase):
+    def test_all_original_planning_functions_are_unchanged(self):
+        root=Path(__file__).resolve().parents[1]
+        expected=json.loads((root/'LEGACY_V2_PROVENANCE.json').read_text())['old_scheduling_functions']
+        source=(root/'failure_recovery/scheduling.py').read_text()
+        actual={n.name:hashlib.sha256(ast.get_source_segment(source,n).encode()).hexdigest()
+                for n in ast.parse(source).body if isinstance(n,ast.FunctionDef)}
+        for name,digest in expected.items():
+            self.assertEqual(actual[name],digest,name)
+
     def test_cpu_coverage_does_not_change_legacy_placement_or_queue(self):
         rng = random.Random(20261127)
         for trial in range(50):
@@ -39,10 +52,10 @@ class LegacyAlgorithmTests(unittest.TestCase):
         changed[0]['generated_token_ids'].append(3)
         self.assertIsNone(s.reuse_recovery_plan(plan, changed, **config))
 
-    def test_historical_cli_has_no_retain_or_completed_plan_binding(self):
+    def test_legacy_v2_adds_completed_binding_but_keeps_no_retain_cli(self):
         args = parse_args(['--gpus', '0', '1', '2', '3', '--recovery-mode', 'resume'])
         self.assertFalse(hasattr(args, 'backup_pool_policy'))
-        self.assertFalse(hasattr(s, 'restore_completed_recovery_plan'))
+        self.assertTrue(hasattr(s, 'restore_completed_recovery_plan'))
 
 
 if __name__ == '__main__':
