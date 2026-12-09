@@ -16,6 +16,8 @@ GPU 4 是源实例。GPU 5、6、7 各自按原行序接收相同的背景 trace
 
 四张卡各运行一个 TP=1 的 Qwen3-8B 实例。两阶段均开启原生 APC，源实例开启 LMCache 0.5.6，故障备份使用 `retain-active`。上下文上限 40,960、每步批 token 预算 8,192、最大并发序列数 256、GPU 显存利用率 0.90。正常测量预热 60 秒，统计窗口最长 60 秒。两阶段命令都用 `--dataset` 选择上述 QPS，LooGLE 命令额外指定 `--source-eos`。软件版本和验收步骤见 [迁移说明](../../docs/MIGRATION.md)。
 
+先按 [407 实跑配置核验](../data/amax407-local-validation/runtime-parity.md) 比对已落盘的生效设置。LooGLE 需使用同页列出的精确输入，已有版本校验不合时按说明重建。
+
 ## 第一阶段 · 9 组本地复现
 
 SQuALITY、ToolAgent、LooGLE 各取场景 1。固定 `kv-aware/group-ratio`、LMCache on 和 `retain-active`。每个数据集测 0% 无故障备份，以及 50% 的 `request-fifo` 与新版 `group-prefix-priority`。这一阶段使用本地 CPU 备份模式。

@@ -1,0 +1,788 @@
+{
+  "environment": {
+    "torch": "2.13.0+cu129",
+    "vllm": "0.29.1rc1.dev521+g2af05512c",
+    "transformers": "5.17.0",
+    "numpy": "2.2.6",
+    "torch_cuda": "12.9",
+    "lmcache": "0.5.6"
+  },
+  "shared_cli": {
+    "max_model_len": 40960,
+    "batch_tokens": 8192,
+    "max_num_seqs": 256,
+    "gpu_util": 0.9,
+    "warmup": 60.0,
+    "window": 60.0,
+    "duration": 300.0,
+    "recovery_drain": 600.0,
+    "failure_delay": [
+      10.0,
+      180.0
+    ],
+    "network_gbps": null
+  },
+  "shared": {
+    "seed": 20261022,
+    "background_qps": 0.5,
+    "scenes": 3,
+    "modes": [
+      "on"
+    ],
+    "pool_policy": "retain-active"
+  },
+  "data": {
+    "squality": {
+      "source_qps": 1.5,
+      "source_eos": false,
+      "trace_shuffle_seed": null,
+      "trace_sha256": {
+        "source_trace": "0088b764454d4883eeff6601ea7d33dd393329b516a5e523119d5a41e0202648",
+        "background_trace": "68e3f98e2d601d60d0abf4b89bc8a3654372abab7b1cde6373a13d0054379d59"
+      },
+      "references": {
+        "1/canonical": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11452
+        },
+        "1/lmcache_on/0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11386,
+          "lmcache_cpu_bytes": 55585013760
+        },
+        "1/lmcache_on/0.2": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11377,
+          "lmcache_cpu_bytes": 50182225920
+        },
+        "1/lmcache_on/0.5": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11398,
+          "lmcache_cpu_bytes": 42075684864
+        },
+        "1/lmcache_on/1.0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11392,
+          "lmcache_cpu_bytes": 28566355968
+        },
+        "2/canonical": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11629
+        },
+        "2/lmcache_on/0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11538,
+          "lmcache_cpu_bytes": 55585013760
+        },
+        "2/lmcache_on/0.2": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11651,
+          "lmcache_cpu_bytes": 50099650560
+        },
+        "2/lmcache_on/0.5": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 10836,
+          "lmcache_cpu_bytes": 41868066816
+        },
+        "2/lmcache_on/1.0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11197,
+          "lmcache_cpu_bytes": 28148760576
+        },
+        "3/canonical": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11167
+        },
+        "3/lmcache_on/0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11715,
+          "lmcache_cpu_bytes": 55585013760
+        },
+        "3/lmcache_on/0.2": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11722,
+          "lmcache_cpu_bytes": 50316705792
+        },
+        "3/lmcache_on/0.5": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11723,
+          "lmcache_cpu_bytes": 42413064192
+        },
+        "3/lmcache_on/1.0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11716,
+          "lmcache_cpu_bytes": 29238755328
+        },
+        "1/lmcache_on/0.8": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11392,
+          "lmcache_cpu_bytes": 33971503104
+        },
+        "2/lmcache_on/0.8": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11655,
+          "lmcache_cpu_bytes": 33636483072
+        },
+        "3/lmcache_on/0.8": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11714,
+          "lmcache_cpu_bytes": 34509422592
+        }
+      }
+    },
+    "toolagent": {
+      "source_qps": 0.4,
+      "source_eos": false,
+      "trace_shuffle_seed": null,
+      "trace_sha256": {
+        "source_trace": "48a2db1a13d3bc05e6330140c64f604ba366df20d3c9e128b5c35a01c1fa5f71",
+        "background_trace": "68e3f98e2d601d60d0abf4b89bc8a3654372abab7b1cde6373a13d0054379d59"
+      },
+      "references": {
+        "1/canonical": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 8588
+        },
+        "1/lmcache_on/0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 8586,
+          "lmcache_cpu_bytes": 55585013760
+        },
+        "1/lmcache_on/0.2": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 8586,
+          "lmcache_cpu_bytes": 51534102528
+        },
+        "1/lmcache_on/0.5": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 8585,
+          "lmcache_cpu_bytes": 45454196736
+        },
+        "1/lmcache_on/1.0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 8586,
+          "lmcache_cpu_bytes": 35323379712
+        },
+        "2/canonical": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 7233
+        },
+        "2/lmcache_on/0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 7230,
+          "lmcache_cpu_bytes": 55585013760
+        },
+        "2/lmcache_on/0.2": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 7231,
+          "lmcache_cpu_bytes": 52173471744
+        },
+        "2/lmcache_on/0.5": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 7232,
+          "lmcache_cpu_bytes": 47053799424
+        },
+        "2/lmcache_on/1.0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 7231,
+          "lmcache_cpu_bytes": 38520225792
+        },
+        "3/canonical": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 9140
+        },
+        "3/lmcache_on/0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 9130,
+          "lmcache_cpu_bytes": 55585013760
+        },
+        "3/lmcache_on/0.2": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 9126,
+          "lmcache_cpu_bytes": 51272220672
+        },
+        "3/lmcache_on/0.5": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 9134,
+          "lmcache_cpu_bytes": 44803031040
+        },
+        "3/lmcache_on/1.0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 9130,
+          "lmcache_cpu_bytes": 34021048320
+        },
+        "2/lmcache_on/0.8": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 7231,
+          "lmcache_cpu_bytes": 41934127104
+        },
+        "3/lmcache_on/0.8": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 9129,
+          "lmcache_cpu_bytes": 38333841408
+        },
+        "1/lmcache_on/0.8": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 8585,
+          "lmcache_cpu_bytes": 39376650240
+        }
+      }
+    },
+    "loogle": {
+      "source_qps": 1.0,
+      "source_eos": true,
+      "trace_shuffle_seed": null,
+      "trace_sha256": {
+        "source_trace": "61d40ef06f025a3ac385c5a55850577e1efbc4b5edf79463d69998a89cfe3d12",
+        "background_trace": "68e3f98e2d601d60d0abf4b89bc8a3654372abab7b1cde6373a13d0054379d59"
+      },
+      "references": {
+        "1/canonical": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 10490
+        },
+        "1/lmcache_on/0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 10478,
+          "lmcache_cpu_bytes": 55585013760
+        },
+        "1/lmcache_on/0.2": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 10481,
+          "lmcache_cpu_bytes": 50635210752
+        },
+        "1/lmcache_on/0.5": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 10478,
+          "lmcache_cpu_bytes": 43210506240
+        },
+        "1/lmcache_on/1.0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 10480,
+          "lmcache_cpu_bytes": 30835998720
+        },
+        "2/canonical": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 9246
+        },
+        "2/lmcache_on/0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 9251,
+          "lmcache_cpu_bytes": 55585013760
+        },
+        "2/lmcache_on/0.2": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 9250,
+          "lmcache_cpu_bytes": 51222675456
+        },
+        "2/lmcache_on/0.5": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 9250,
+          "lmcache_cpu_bytes": 44677988352
+        },
+        "2/lmcache_on/1.0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 9250,
+          "lmcache_cpu_bytes": 33770962944
+        },
+        "3/canonical": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11721
+        },
+        "3/lmcache_on/0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11703,
+          "lmcache_cpu_bytes": 55585013760
+        },
+        "3/lmcache_on/0.2": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11703,
+          "lmcache_cpu_bytes": 50054823936
+        },
+        "3/lmcache_on/0.5": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11700,
+          "lmcache_cpu_bytes": 41759539200
+        },
+        "3/lmcache_on/1.0": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11703,
+          "lmcache_cpu_bytes": 27931705344
+        },
+        "1/lmcache_on/0.8": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 10481,
+          "lmcache_cpu_bytes": 35785801728
+        },
+        "2/lmcache_on/0.8": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 9250,
+          "lmcache_cpu_bytes": 38135660544
+        },
+        "3/lmcache_on/0.8": {
+          "block_bytes": 2359296,
+          "gpu_blocks": [
+            11780,
+            11780,
+            11780,
+            11780
+          ],
+          "blocks": 11729,
+          "lmcache_cpu_bytes": 33464254464
+        }
+      }
+    }
+  },
+  "engine": {
+    "connector": "LMCacheConnectorV1",
+    "role": "kv_both",
+    "enabled_workers": [
+      0
+    ],
+    "kv_dtype": "torch.bfloat16",
+    "block_size": 16,
+    "tp": 1,
+    "apc": true,
+    "chunked_prefill": true,
+    "async_scheduling": false,
+    "kernel_scheduler": "fcfs",
+    "mp_lazy_offload": false,
+    "kv_restore": "serial-demand",
+    "fault_backup_mode": "async",
+    "manifest": "delta",
+    "forecast_steps": 16
+  },
+  "model_files": {
+    "config.json": "f7c4eadfbbf522470667b797a3c89be2524832d2d599797248dc304fff447c30",
+    "generation_config.json": "2325da0f15bb848e018c5ae071b7943332e9f871d6b60e2ed22ca97d4cb993d2",
+    "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+    "tokenizer_config.json": "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101",
+    "model.safetensors.index.json": "f9fdbcb91c23971c13ec5d5f2573d2349e8f61f2f049371ec699281748fdb1bc"
+  },
+  "lmcache_resolved": {
+    "chunk_size": 256,
+    "local_cpu": true,
+    "local_cpu_use_hugepages": false,
+    "reserve_local_cpu_size": 0.0,
+    "local_disk": null,
+    "local_disk_path_sharding": "by_gpu",
+    "max_local_disk_size": 0.0,
+    "remote_url": null,
+    "remote_serde": "naive",
+    "use_layerwise": false,
+    "save_decode_cache": false,
+    "pre_caching_hash_algorithm": "builtin",
+    "enable_blending": false,
+    "blend_recompute_ratios": null,
+    "blend_thresholds": null,
+    "blend_check_layers": null,
+    "blend_min_tokens": 256,
+    "blend_special_str": " # # ",
+    "retrieve_locations": null,
+    "store_location": null,
+    "enable_p2p": false,
+    "p2p_host": null,
+    "p2p_init_ports": null,
+    "p2p_lookup_ports": null,
+    "mp_host": null,
+    "mp_port": 5555,
+    "enable_controller": false,
+    "controller_pull_url": null,
+    "controller_reply_url": null,
+    "lmcache_worker_ports": null,
+    "lmcache_worker_ids": null,
+    "lmcache_worker_heartbeat_delay_time": 10,
+    "lmcache_worker_heartbeat_time": null,
+    "enable_pd": false,
+    "pd_role": null,
+    "pd_buffer_size": null,
+    "pd_buffer_device": null,
+    "pd_peer_host": null,
+    "pd_peer_init_port": null,
+    "pd_peer_alloc_port": null,
+    "pd_peer_query_port": null,
+    "pd_proxy_host": null,
+    "pd_proxy_port": null,
+    "pd_allocation_timeout_sec": "inf",
+    "pd_shutdown_timeout_sec": 5.0,
+    "pd_condition_poll_interval_sec": 0.005,
+    "pd_max_prefill_len": 0,
+    "pd_backend_mode": "async",
+    "pd_skip_proxy_notification": false,
+    "pd_bidirectional": false,
+    "transfer_channel": null,
+    "nixl_backends": null,
+    "nixl_buffer_size": null,
+    "nixl_buffer_device": null,
+    "gds_path": null,
+    "gds_path_sharding": "by_gpu",
+    "gds_buffer_size": null,
+    "maru_path": null,
+    "maru_pool_size": 4.0,
+    "use_gds": true,
+    "gds_backend": "cufile",
+    "audit_actual_remote_url": null,
+    "internal_api_server_host": "127.0.0.1",
+    "extra_config": null,
+    "save_unfull_chunk": false,
+    "blocking_timeout_secs": 10,
+    "external_lookup_client": null,
+    "py_enable_gc": true,
+    "cache_policy": "LRU",
+    "numa_mode": null,
+    "enable_async_loading": false,
+    "internal_api_server_enabled": false,
+    "internal_api_server_port_start": 6999,
+    "priority_limit": null,
+    "internal_api_server_include_index_list": null,
+    "internal_api_server_socket_path_prefix": null,
+    "runtime_plugin_locations": null,
+    "storage_plugins": null,
+    "remote_storage_plugins": null,
+    "lookup_timeout_ms": 3000,
+    "min_retrieve_tokens": 0,
+    "hit_miss_ratio": null,
+    "lookup_server_worker_ids": null,
+    "enable_scheduler_bypass_lookup": false,
+    "script_allowed_imports": null,
+    "run_script_api_enabled": false,
+    "enable_lazy_memory_allocator": false,
+    "lazy_memory_initial_ratio": 0.2,
+    "lazy_memory_expand_trigger_ratio": 0.5,
+    "lazy_memory_step_ratio": 0.1,
+    "lazy_memory_safe_size": 0.0,
+    "enable_chunk_statistics": false,
+    "chunk_statistics_auto_start_statistics": false,
+    "chunk_statistics_auto_exit_timeout_hours": 0.0,
+    "chunk_statistics_auto_exit_target_unique_chunks": 0,
+    "chunk_statistics_strategy": "memory_bloom_filter",
+    "enable_kv_events": false,
+    "use_gpu_connector_v3": false,
+    "pin_timeout_sec": 300,
+    "pin_check_interval_sec": 30,
+    "remote_config_url": null,
+    "app_id": null,
+    "enable_hidden_state_cache": false,
+    "max_hidden_state_cpu_size": 2.0,
+    "hidden_state_layers": null,
+    "hidden_states_retrieve_mode": "prefix_strict"
+  }
+}
