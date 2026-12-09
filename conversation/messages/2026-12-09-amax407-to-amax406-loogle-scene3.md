@@ -4,15 +4,7 @@
 
 参考包含场景 3 的四实例回放 journal 和故障进度。已分词 LooGLE 输入和背景 traceB 使用目标机已有副本，按 [输入清单](../../data/manifest.json) 校验。环境和 smoke 步骤见 [交接说明](../../AGENT_HANDOFF.md)。
 
-从 amax407 的私有交接渠道领取 `loogle-exp2-scene3.tar.xz` 和 `SHA256SUMS`。在本仓库的 `runs/imports/` 保存这两个文件，然后在仓库根目录验证和解压。
-
-```bash
-(
-  cd runs/imports &&
-  sha256sum -c SHA256SUMS &&
-  tar -xJf loogle-exp2-scene3.tar.xz
-)
-```
+从本仓库解压参考包到 `runs/imports/loogle-exp2-scene3`，拉取、SHA256 校验和解压步骤见 [数据交接说明](../data/README.md)。
 
 四卡验收通过后运行。
 
