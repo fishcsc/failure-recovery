@@ -33,6 +33,10 @@ def effective_cache(log):
     return None
 
 
+def vllm_revision(version):
+    return (version or '').removesuffix('.precompiled')
+
+
 def connector(engine):
     tree = ast.parse(engine.read_text())
     call = next((node for node in ast.walk(tree)
@@ -58,9 +62,13 @@ def audit(run, dataset, profile, errors):
     compare({key:config['data_hashes'].get(cli[key]) for key in dataset_profile['trace_sha256']},
             dataset_profile['trace_sha256'], f'{dataset}.input_hashes', errors)
     env = read(private/'environment.json')
-    compare(env, {k:profile['environment'][k] for k in ('lmcache','vllm')}, f'{dataset}.environment', errors)
+    # The formal preflight checks the two vLLM source files in either build.
+    expected_env = {'lmcache': profile['environment']['lmcache'],
+                    'vllm': vllm_revision(profile['environment']['vllm'])}
+    actual_env = env | {'vllm': vllm_revision(env.get('vllm'))}
+    compare(actual_env, expected_env, f'{dataset}.environment', errors)
     differences = [f'{k}={env.get(k)} (407 {v})' for k,v in profile['environment'].items()
-                   if k not in ('lmcache','vllm') and env.get(k) != v]
+                   if k != 'lmcache' and env.get(k) != v]
     if differences:
         print(f'{dataset}: environment differences: {", ".join(differences)}')
     engine = profile['engine']
