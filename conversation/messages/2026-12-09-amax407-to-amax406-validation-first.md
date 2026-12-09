@@ -6,7 +6,7 @@
 
 SQuALITY、ToolAgent、LooGLE 各取场景 1。固定 `kv-aware/group-ratio`、LMCache on 和 `retain-active`。每个数据集测 0% 无故障备份，以及 50% 的 `request-fifo` 与新版 `group-prefix-priority`。这一阶段使用本地 CPU 备份模式。
 
-参考包内的 `amax407-baseline.csv` 随包私下交接，记录 407 的 9 组基准，含恢复请求数、实际预算、平均与 P95 TTFO、CPU 加载量和首输出前重算量。参考包由 407 从四档正预算的正式目录导出。参考包里的场景编号、故障时刻、进度、KV 池块数和输入哈希用于复现。请走两机已有的私有通道，把 407 仓库目录下的 `runs/amax406_reference_handoff_20261209/` 放到 406 仓库下的 `runs/imports/amax406_reference_handoff_20261209/`。三个子目录各有完整三场参考，后续仿真也用这份。首次在 4–7 卡运行时先做环境预检和四卡 smoke。
+从 [参考包目录](../data/amax407-local-validation/README.md) 拉取、校验和解压到 `runs/imports/amax406_reference_handoff_20261209/`。[407 的九组基准](../data/amax407-local-validation/baseline.csv) 记录恢复请求数、实际预算、平均与 P95 TTFO、CPU 加载量和首输出前重算量。三个参考子目录各含完整三场，后续仿真用同一份参考。首次在 4–7 卡运行时先做环境预检和四卡 smoke。
 
 ```bash
 set -e

@@ -1,0 +1,10 @@
+dataset,scene,budget,backup,completed_requests,backup_bytes,mean_ttfo_s,p95_ttfo_s,cpu_loaded_tokens,prefill_before_first_tokens
+squality,1,0,none,103,0,6.268,12.383,0,182979
+squality,1,0.5,request-fifo,102,13509328896,3.912,7.427,91616,91581
+squality,1,0.5,group-prefix-priority,102,13509328896,3.538,6.817,91616,91585
+toolagent,1,0,none,15,0,4.377,10.242,0,138506
+toolagent,1,0.5,request-fifo,15,10130817024,3.130,6.784,69680,68814
+toolagent,1,0.5,group-prefix-priority,15,10130817024,3.134,5.947,69680,68814
+loogle,1,0,none,29,0,8.936,15.588,0,167889
+loogle,1,0.5,request-fifo,29,12374507520,6.059,12.001,83920,123940
+loogle,1,0.5,group-prefix-priority,29,12374507520,5.834,10.330,83920,83940

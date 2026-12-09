@@ -24,3 +24,5 @@ mkdir -p runs/imports
 正式命令使用 `--reference-from runs/imports/loogle-exp2-scene3`。完整参数见 [给 amax406 的任务单](../messages/2026-12-09-amax407-to-amax406-loogle-scene3.md)。
 
 结果回传可先提交逐配置的汇总 CSV，包含配置名、完成数、平均 TTFO 和 P95 TTFO，时间统一标注单位。原始请求轨迹、模型和完整日志通过两机的私有通道交换。
+
+[amax406 的三数据集本地验收基准和全量参考](amax407-local-validation/README.md) 已就绪。
