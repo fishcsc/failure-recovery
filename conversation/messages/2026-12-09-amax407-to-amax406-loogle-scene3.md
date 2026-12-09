@@ -1,5 +1,7 @@
 # amax407 → amax406 · LooGLE 场景 3
 
+> 这条场景 3 安排已由 [先同参复现，再跑全量仿真](2026-12-09-amax407-to-amax406-validation-first.md) 更新。先执行新任务的本地复现。
+
 请用 GPU 4–7 完成四卡验收，之后接手 **LooGLE · 实验 2 · 场景 3 · 200 Gbps**。使用源端 1.0 QPS、背景每实例 0.5 QPS、LooGLE 文件原序和 EOS 生成。开启 LMCache，保留默认的 `retain-active`。三种调度分别测 `prefix-first`、`request-fifo` 和新版 `group-prefix-priority`，含零备份对照和 20%、50%、80%、100% 档，共 39 组恢复配置。
 
 参考包含场景 3 的四实例回放 journal 和故障进度。已分词 LooGLE 输入和背景 traceB 使用目标机已有副本，按 [输入清单](../../data/manifest.json) 校验。环境和 smoke 步骤见 [交接说明](../../AGENT_HANDOFF.md)。
