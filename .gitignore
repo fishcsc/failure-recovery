@@ -9,6 +9,8 @@ backups/
 data/SQuALITY/
 data/qwen_traceB_blksz_16.jsonl
 data/toolagent_trace.jsonl
+data/loogle/
+data/prefix_candidates/
 data/*.gz
 models/
 *.so

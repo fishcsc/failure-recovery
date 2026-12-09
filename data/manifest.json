@@ -16,5 +16,10 @@
     "sha256": "48a2db1a13d3bc05e6330140c64f604ba366df20d3c9e128b5c35a01c1fa5f71",
     "bytes": 4415857,
     "rows": 23608
+  },
+  "loogle": {
+    "path": "data/loogle/loogle_tokens.jsonl",
+    "sha256": "61d40ef06f025a3ac385c5a55850577e1efbc4b5edf79463d69998a89cfe3d12",
+    "rows": 2774
   }
 }

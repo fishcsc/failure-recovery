@@ -10,10 +10,11 @@ import unittest
 from unittest.mock import patch
 
 import experiments as e
+from deployment.backup_network import BackupNetwork, mask_assignments, remote_prefix_credits
 from scripts import prepare_data as data_setup
 from failure_recovery import scheduling as s
 from failure_recovery.cpu_kv import collect_actual_full
-from failure_recovery.engine import FailureRunner
+from failure_recovery.engine import FailureRunner, valid_completion
 
 
 class PortableExperimentsTests(unittest.TestCase):
@@ -44,12 +45,30 @@ class PortableExperimentsTests(unittest.TestCase):
     def test_matrices_and_no_duplicate_zero_budgets(self):
         self.assertEqual(len(e.case_matrix('experiment1', ['on'])), 12)
         rows = e.case_matrix('experiment2', ['off'])
-        self.assertEqual(len(rows), 30)
-        self.assertEqual(len(set(rows)), 30)
+        self.assertEqual(len(rows), 39)
+        self.assertEqual(len(set(rows)), 39)
         self.assertEqual(sum(r[-1] == '0' for r in rows), 3)
-        self.assertEqual(len(e.case_matrix('experiment2', ['off'], True)), 10)
+        self.assertEqual(len(e.case_matrix('experiment2', ['off'], True)), 13)
         self.assertEqual(len(e.case_matrix('overview', ['off', 'on'])), 30)
         self.assertEqual(len(e.case_matrix('smoke', ['off'])), 2)
+
+    def test_focused_backups_and_overview_use_queue_guided_policies(self):
+        rows=e.case_matrix('experiment2',['off'],True)
+        self.assertEqual({r[2:4] for r in rows},{('kv-aware','group-ratio')})
+        self.assertEqual({r[4] for r in rows},set(e.PAPER_BACKUPS)|{'none'})
+        policies=['group-prefix-priority','recovery-queue-fifo']
+        smoke=e.case_matrix('smoke',['off'],backup_policies=policies)
+        self.assertEqual([r[4] for r in smoke],['none',*policies])
+        partial=e.case_matrix('smoke',['off'],backup_policies=policies,backup_scales=['0.5'])
+        self.assertEqual([(r[4],r[5]) for r in partial],
+                         [('none','0'),('group-prefix-priority','0.5'),('recovery-queue-fifo','0.5')])
+        overview=e.case_matrix('overview',['off'])
+        self.assertEqual({r[4] for r in overview},{'none','request-fifo','group-prefix-priority'})
+        ours=[r for r in overview if r[1]=='Ours']
+        self.assertEqual({r[2:4] for r in ours},{('kv-aware','group-ratio')})
+        self.assertEqual([(r[4],r[5]) for r in ours],
+                         [('none','0'),*[( 'group-prefix-priority',z)
+                                        for z in ('0.2','0.5','0.8','1.0')]])
 
     def test_budget_is_unique_full_blocks_rounded_down(self):
         ref = dict(blocks=11789, block_bytes=1048576)
@@ -57,6 +76,37 @@ class PortableExperimentsTests(unittest.TestCase):
         self.assertEqual(e.budget_bytes(ref, '0.8'), 9431*1048576)
         self.assertEqual(e.budget_bytes(ref, '1.0'), 11789*1048576)
         self.assertEqual(e.budget_bytes(ref, '0'), 0)
+
+    def test_eos_completion_uses_native_stop_and_preserves_fixed_length(self):
+        stopped = [NS(finish_reason='stop')]
+        limited = [NS(finish_reason='length')]
+        self.assertTrue(valid_completion(stopped, 9, 1024, ignore_eos=False))
+        self.assertFalse(valid_completion(stopped, 9, 1024))
+        self.assertFalse(valid_completion(limited, 9, 1024, ignore_eos=False))
+        self.assertTrue(valid_completion(limited, 1024, 1024))
+
+    def test_network_refresh_and_shared_egress_gate_continuous_prefix_by_worker(self):
+        network = BackupNetwork()
+        network.rounds = [
+            dict(step=1, start=0, transfers=[(2, 'head')], ready={'head': 0}),
+            dict(step=17, start=1, transfers=[(1, 'head'), (2, 'tail'), (2, 'head')],
+                 ready={'head': 1, 'tail': 1}),
+        ]
+        blocks = [dict(block_key=key, logical_block=i, cpu_slot=i, generation=1)
+                  for i, key in enumerate(('head', 'tail'))]
+        checkpoint = dict(request_id='A', prompt_token_ids=[1]*48, source_computed_tokens=48,
+                          cpu_kv=dict(blocks=blocks, slots=[0, 1]))
+        source = dict(stopped_monotonic_s=1.25, cpu_backup={'block_bytes': 100_000_000},
+                      checkpoints=[checkpoint])
+        stats, deliveries = network.at_fault(source, gbps=8)
+        self.assertEqual(stats['round_step'], 17)
+        self.assertEqual(stats['arrived_copies'], 2)
+        config = dict(mode='resume', survivors=[1, 2])
+        self.assertEqual(remote_prefix_credits([checkpoint], config, deliveries, 1.25),
+                         {1: {'A': 16}, 2: {'A': 0}})
+        masked = mask_assignments({2: [checkpoint]}, deliveries, 1.25)
+        self.assertEqual(masked[2][0]['cpu_kv']['slots'], [])
+        self.assertEqual(checkpoint['cpu_kv']['slots'], [0, 1])
 
     def test_full_deduplicates_physical_hash_not_request_coverage(self):
         block = lambda k: NS(block_hash=k, is_null=False)

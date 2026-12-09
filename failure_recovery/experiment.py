@@ -14,6 +14,9 @@ from pathlib import Path
 import tempfile
 import time
 
+from deployment.group_append_local import append_local_groups
+from deployment.backup_network import remote_prefix_credits, mask_assignments
+from deployment.remote_recovery_placement import estimate_work
 from workload import worker_workload, validate_replicas
 
 from .cpu_kv import (PREFIX_BACKUP_POLICIES, SharedKVPool, WallProfile, profile_phase,
@@ -37,7 +40,8 @@ def experiment_config(args, engines=()):
             'manifest_mode','manifest_debug_oracle',
             'ttft_stability', 'ttft_relative_tolerance', 'ttft_absolute_tolerance_ms',
             'ingress_policy',
-            'qps_scope', 'arrival', 'request_routing', 'trace_order', 'trace_shuffle_seed', 'cpu_cache_gb',
+            'qps_scope', 'arrival', 'request_routing', 'trace_order', 'trace_shuffle_seed', 'source_eos',
+            'network_gbps', 'cpu_cache_gb',
             'gpu_memory_utilization', 'max_num_seqs', 'batch_tokens', 'max_model_len', 'dtype', 'eager',
             'warmup', 'window', 'max_duration', 'recovery_drain', 'recovery_mode', 'require_stable_before_failure', 'failure_when_busy',
             'recovery_cache_policy', 'recovery_scheduler', 'recovery_execution', 'recovery_order', 'comparison_orders', 'comparison_cases', 'comparison_repeats', 'kv_min_shared_tokens', 'kv_split_factor',
@@ -233,16 +237,44 @@ class FailureCoordinator:
         config=recovery_plan_config(list(range(1,self.args.instances)),self.args.recovery_scheduler,
             self.args.recovery_mode,self.args.kv_min_shared_tokens,self.args.kv_split_factor,
             self.args.recovery_order,getattr(self.args,'source_submission_order',False))
+        placement_policy = getattr(self.args, 'backup_placement_policy', 'replan')
+        network_rate = getattr(self.args, 'network_gbps', None)
+        network_stats = None
+        remote_ready = None
         completed_plan=None
+        append_details = None
         if getattr(self.args,'cpu_kv_backup_gb',0):
             # 冻结目录自带已完成保护的计划；不能采用后台尚未完成的新预测版本。
             completed_plan=source.get('cpu_recovery_plan',self.recovery_plan)
-            self.assignments=restore_completed_recovery_plan(completed_plan,checkpoints,
-                placement_policy=getattr(self.args,'backup_placement_policy','replan'),**config)
+            if network_rate is not None:
+                network_stats, deliveries = source.pop('_backup_network')
+                cutoff = source['stopped_monotonic_s']
+                remote_ready = remote_prefix_credits(checkpoints, config, deliveries, cutoff)
+            if (completed_plan is not None and getattr(self.args, 'backup_policy', None) == 'group-prefix-priority'
+                    and placement_policy == 'replan'):
+                self.assignments, append_details = append_local_groups(
+                    restore_completed_recovery_plan, completed_plan, checkpoints, placement_policy, config,
+                    fast=True, ready_by_worker=remote_ready)
+            else:
+                self.assignments=restore_completed_recovery_plan(completed_plan,checkpoints,
+                    placement_policy=placement_policy,**config)
+            if network_stats is not None:
+                self.assignments = mask_assignments(self.assignments, deliveries, cutoff)
+                work = estimate_work(self.assignments, config, remote_ready)['per_request']
+                network_stats.update(
+                    source_prefix_tokens=sum(16*len(r['cpu_kv']['blocks']) for r in checkpoints),
+                    assigned_remote_prefix_tokens=sum(16*len(r['cpu_kv']['blocks'])
+                        for rows in self.assignments.values() for r in rows))
+                for rows in self.assignments.values():
+                    for row in rows:
+                        row['estimated_prefill_tokens'] = work[row['request_id']]
             plan_reused=completed_plan is not None
         else:
             self.assignments=reuse_recovery_plan(self.recovery_plan,checkpoints,**config)
             plan_reused=self.assignments is not None
+            if network_rate is not None:
+                network_stats = dict(gbps=network_rate, topology='shared-source-egress',
+                                     selected_copies=0, arrived_copies=0)
         if not getattr(self.args,'cpu_kv_backup_gb',0) and not plan_reused:
             # 故障时缺失量策略使用当前 READY/APC；其他策略沿用原有输入长度估计。
             available = {}
@@ -259,10 +291,9 @@ class FailureCoordinator:
             recovery_plan_reused=plan_reused,recovery_scheduling_ms=scheduling_ms,
             recovery_plan_version=(completed_plan or self.recovery_plan)['version'] if plan_reused else None,
             recovery_plan_locked=bool(getattr(self.args,'cpu_kv_backup_gb',0)),
-            recovery_append_policy=('prefix-then-load'
-                if getattr(self.args,'backup_placement_policy','replan')=='fixed-prefix'
+            recovery_append_policy=('prefix-then-load' if placement_policy=='fixed-prefix'
                 else 'equal' if self.args.recovery_scheduler=='equal' else 'prefill-balanced'),
-            recovery_placement_policy=getattr(self.args,'backup_placement_policy','replan'),
+            recovery_placement_policy=placement_policy,
             recovery_plan_backup_step=completed_plan.get('backup_step') if completed_plan else None,
             recovery_plan_forecast_step=completed_plan.get('forecast_step') if completed_plan else None,
             recovery_new_requests=(sum(r['request_id'] not in set(completed_plan['request_ids'])
@@ -311,6 +342,11 @@ class FailureCoordinator:
                 source_generated_tokens=r.get('source_generated_tokens', 0),
                 input_length=r['input_length'], output_length=r['output_length'])
                 for w, items in self.forwarding.items() for r in items])
+        if append_details is not None:
+            self.plan.update(recovery_append_policy='group-aware',
+                             recovery_append=dict(implementation='fast', **append_details))
+        if network_stats is not None:
+            self.plan['network_backup'] = network_stats
         if getattr(self.args, 'cpu_kv_backup_gb', 0):
             for entry in self.plan['assignment']:
                 checkpoint = next(r for items in self.assignments.values() for r in items

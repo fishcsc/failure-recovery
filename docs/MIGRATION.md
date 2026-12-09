@@ -1,122 +1,129 @@
-# 从旧迁移包更新至当前四卡实验
+# 从另一台服务器继续 CoReKV 实验
 
-## 给目标服务器 Agent 的任务
+## 检出代码和配置环境
 
-1. 保存目标机已有改动和结果，在单独目录拉取此仓库。旧包保留，不覆盖原环境。
-2. 读取 `README.md`，配置 Python、Qwen3-8B 模型、旧迁移包路径和物理 GPU 编号。
-3. 运行数据准备、CPU 单测、`preflight --lmcache off/on`、`smoke`，验证真实 CPU KV 加载与续接。
-4. Smoke 成功后，用同四张空闲 A6000 顺序运行 overview、实验1、实验2。默认3个新故障现场，SQuALITY 后再 ToolAgent。不要同时启动两套争用同四张卡。
-5. 单项失败保留原因并继续下一项。不要关掉故障校验，不要通过反复抽样或重试筛选有利结果，不要提前承诺 Ours 一定优于其他方法。
-6. 汇报三个顶层报告的位置、成功/计划数量、失败原因，以及实际 Full/READY 量、平均和P95 TTFO、故障前源实例与全系统吞吐。
-
-旧迁移包面向 32B/A100，本次默认 8B/A6000。若目标机只有32B模型，先取得8B模型或明确另设实验，不要将32B强行加载到单张48GB卡。不要将源端 `.so`、CUDA库、模型文件复制到 GitHub。
-
-## 环境与数据
-
-旧包的 vLLM 基础提交为 `2af05512cf94eda87b4eb51e9f1345a12337a36d`，源文件与当前实现一致。`environment/vllm-required.json` 记录 Scheduler 和 GPU ModelRunner 的 SHA256，preflight 自动验证。若不通过，通常是导入了系统里的另一个 vLLM、旧 editable 目录移动，或目标机自行修改过源码。先检查：
+在已有 `main` 或 `current` 检出目录执行 `git pull --ff-only`。若本机有其他改动或需要保留旧分支，可另建目录。
 
 ```bash
-"$BENCH_PYTHON" -c 'import vllm; print(vllm.__file__, vllm.__version__)'
-"$BENCH_PYTHON" -c 'import torch; print(torch.__version__, torch.version.cuda)'
-"$BENCH_PYTHON" -m pip check
+git clone --branch current https://github.com/fishcsc/failure-recovery.git failure-recovery-current
+cd failure-recovery-current
+cp config.env.example config.env
 ```
 
-如需恢复旧源，请用旧包 `environment/vllm-source.tar.gz` 在新目录解压并按旧包安装说明复原 editable 指向。不能直接 `pip install -U vllm` 替代它，因为代码依赖原生块表和调度器接口。
+在 `config.env` 填写目标机路径。使用已有 Python 环境和未量化 BF16 Qwen3-8B，`GPUS="0 1 2 3"` 按实际卡号调整。四张卡各运行一个 TP=1 实例，第一张为故障源。这套四实例实验需要四张可用 GPU。
 
-源环境版本列于 `environment/source-versions.json`。旧包 NumPy 2.3.5 与 LMCache 0.5.6 所要求的 `numpy<=2.2.6` 不一致，本次约束文件固定2.2.6。**amax407已确认是 Torch2.13.0+cu129 / CUDA12.9**，不能安装源端的cu13 LMCache wheel。示例配置已填写模型 `/data2/scchen/tp_error/models/Qwen3-8B` 和 Python `/data2/scchen/envs/fault_vllm/bin/python`。
-
-`install_lmcache.sh` 对cu129固定官方 v0.5.6 提交 `3e11e10812b448142c6cdb177a3058652bd826fa`，设置 `LMCACHE_CUDA_MAJOR=12`，并以 `--no-build-isolation` 针对既有 Torch 构建。官方该版本会选择 `cupy-cuda12x` 和 `cuda-python>=12,<13`，不是cu13依赖。[官方CUDA构建配置](https://github.com/LMCache/LMCache/blob/v0.5.6/setup_extensions/build_profiles/cuda.py)、[CUDA12依赖](https://github.com/LMCache/LMCache/blob/v0.5.6/requirements/cuda12_core.txt)。
+使用 vLLM `0.29.1rc1.dev521+g2af05512c`，基础提交为 `2af05512cf94eda87b4eb51e9f1345a12337a36d`。预检按 `environment/vllm-required.json` 校验 Scheduler 和 GPU ModelRunner；CUDA、Torch 与驱动按该服务器可用的组合适配。预检通过即可沿用原环境。默认需要 LMCache 0.5.6。目标为 Torch cu129 且缺少兼容的 LMCache 时，使用仓库的编译脚本和匹配的 CUDA 开发工具链。
 
 ```bash
 set -a
 source config.env
 set +a
-# 仅在默认CUDA_HOME没有指向12.9开发工具链时填写实际位置
-export CUDA_HOME=/实际/CUDA12.9目录
+"$BENCH_PYTHON" -c 'import torch, vllm; print(torch.__version__, torch.version.cuda); print(vllm.__version__, vllm.__file__)'
+# 仅在 cu129 环境缺少兼容的 LMCache 时执行
 bash scripts/install_lmcache.sh
-bash scripts/run.sh preflight --lmcache on
 ```
 
-脚本检查nvcc版本，使用A6000的sm_86、目标Torch的C++ ABI和保守编译并发数，并把现有Torch完整版本加入pip约束。Torch自带CUDA运行库不等于nvcc工具链，缺少时先补齐匹配的12.9开发工具，不能为满足依赖改装Torch/驱动。cu13环境仍可安装同版本wheel。源码构建方式遵循[官方自定义Torch兼容说明](https://docs.lmcache.ai/getting_started/compatibility.html)；amax407实际编译及GPU恢复仍待该机验证，不能以源端cu132验证替代。
+LMCache 安装脚本使用既有 Torch，CUDA 12 编译需有 `nvcc`，可通过 `CUDA_HOME` 指定工具链。只检查 GPU 是否可见可运行 `nvidia-smi)。[LMCache 0.5.6 CUDA 构建配置](https://github.com/LMCache/LMCache/blob/v0.5.6/setup_extensions/build_profiles/cuda.py)
 
-preflight 默认检查 LMCache 安装及 GPU 扩展。`--skip-gpu-check` 只用于无 GPU 的 CPU 预检，不证明 CUDA 扩展可运行。`preflight --lmcache off` 可以独立验证实验2环境。
+## 准备输入
 
-SQuALITY、背景 traceB 从旧包复用，SHA256 与行数记录于 `data/manifest.json`。ToolAgent 复用目标机已有文件或通过服务器间复制，再由准备脚本校验，见README。公开仓库不包含数据正文/压缩包、模型或历史实验记录。数据语义：
+先在目标机已有迁移包、数据目录或模型缓存查找文件。将 `LEGACY_PACKAGE` 指到原迁移包的解压目录。脚本链接并验证 SQuALITY、背景 traceB，接受已有的 ToolAgent 和 LooGLE 输入。可以用 `--copy` 保留独立副本。只跑 SQuALITY 时可省略另外两份输入。
 
-- SQuALITY 使用已准备的真实 `prompt_token_ids`，保留文档在前、问题在后的前缀结构。
-- ToolAgent/traceB 是长度和前缀 Hash 的请求 trace。`workload.request_prompt` 用确定性 token 序列还原前缀共享结构，并非原始自然语言正文。ToolAgent 的 trace Hash 粒度512tokens、背景Qwen traceB粒度16tokens；与引擎 KV 块固定16tokens不是同一参数。
-- 到达顺序为本地行序，constant 到达时间为 `index/QPS`；背景流在三个幸存实例复制，每实例0.5QPS，不是再除以3。
-- 上下文超限/无效行按原有逻辑过滤，准备清单位于 `private/input_traces`。改变模型、上下文或输入会改变故障现场，应重新建立输出目录。
-
-## 三套矩阵
-
-### Overview
-
-| 方法 | 分卡 | 卡内排序 | 备份 |
-| --- | --- | --- | --- |
-| 全部重算 | equal | source | 无，复用DejaVu零预算 |
-| DejaVu | equal | source | request-fifo |
-| Lumen | prefill-balanced | source | request-fifo |
-| Ours | kv-aware | group-ratio | group-prefix-queue |
-
-预算为实际 Full 的0、0.2、0.5、0.8、1倍。每场景每模式15组独立恢复，全部重算作为跨预算的同场景零预算参照，不重复运行。这里 DejaVu/Lumen 是上述策略组合的实验标签，不代表完整复现其原论文系统。
-
-LMCache off 不占普通缓存CPU；on 仅故障源配置 LMCache，预算为 `2*源GPU_KV字节-故障备份预算`。APC始终开启。每个 on 档位重新录制一个无故障备份参考，保持该档位的 LMCache 容量，再让三种方法配对。不同档位受 LMCache 容量影响，running 集合可能变化，报告明确分开；不能把它们写成完全同一现场。
-
-### 实验1
-
-分卡 `equal / prefill-balanced / kv-aware-no-balanced / kv-aware`，卡内排序 `source / shortest / group-ratio`，共12种。CPU故障备份为0，默认LMCache开启，容量2×源GPU KV。三现场36组，四种分卡与排序独立交叉。没有 CPU 备份时扣减自然为0。
-
-### 实验2
-
-三种固定调度 `equal/source`、`prefill-balanced/source`、`kv-aware/group-ratio`。每种测试零备份和三种正预算（0.2/0.5/1倍）下的三种备份，三现场90组。默认不启用 LMCache。`--kv-only` 是最近单独研究备份时用的固定KV调度子集。
-
-| 备份策略 | 实际选择 |
-| --- | --- |
-| prefix-first（equal） | 按前缀深度轮转，请求优先得到较均匀的前缀覆盖；相同Hash只占一份物理槽位 |
-| request-fifo（fifo） | 源请求顺序，先尽量补齐前一个请求的连续前缀，再备份后一个 |
-| group-prefix-queue（共享组） | 先按深度轮转各多成员组的共同前缀；再按目标卡队列位置轮转请求，每次尽量补齐该请求 |
-
-共享组沿用当前方法实际模拟的目标队列，在同一目标实例内找共享前缀，不强制改成 Ours 调度。预算约束的是**源实例 CPU 池唯一物理块**，不是按目标实例复制后求和。对应已验证的旧实验口径。
-
-默认 retain-active：请求仍活跃时不主动替换已选备份，结束释放后才给新块。可显式改 `--pool-policy reselect` 做允许替换对照，必须另建输出目录并在论文中区分。16步刷新的是模拟调度计划，期间增量备份继续执行。
-
-## 执行与恢复边界
-
-```text
-读取模型/输入与配置
-→ 首次启动冻结本次代码，准备固定到达表
-→ 录制本机参考，无备份源实际 running 完整块按Hash去重，得到本场景 Full
-→ 沿用参考测得的各卡 GPU KV 块数，防止不同组因启动测量改变显存容量
-→ 每个模式/预算独立做原生与保护配置的在线正常测速
-→ 各组合真实执行参考推理轨迹，并在故障点校验源现场
-→ 源停止，只使用已发布的 READY KV 和对应已完成保护计划
-→ 幸存实例按计划接收请求，新请求按当前调度追加，故障请求优先于普通waiting
-→ 按组到达执行边界时加载可用prefix，缺失部分Prefill，再继续生成
-→ 排空故障请求和后续转发，写三份Markdown与私有明细
+```bash
+"$BENCH_PYTHON" scripts/prepare_data.py --legacy-package "$LEGACY_PACKAGE" \
+  --toolagent-trace /private/path/toolagent_trace.jsonl \
+  --loogle-trace /private/path/loogle_tokens.jsonl
 ```
 
-前台执行推理，后台线程处理上一份已完成状态的扫描、预测、选块、槽位管理、D2H和READY发布。前台必须维护短暂GPU块引用，防止后台复制前块被复用；保留最新实现的让推理先提交输出取回、后台再工作的次序。源故障时不等待未完成D2H变成可用备份。
+SQuALITY 或 traceB 分散在不同目录时，可给准备脚本加 `--squality-trace` 或 `--background-trace`。如果缺少文件，通过两台服务器之间已有的私有通道复制。LooGLE 使用已分词的 `data/loogle/loogle_tokens.jsonl`，共 2,774 行，由 `shortdep_qa` 和 `longdep_qa` 按原始顺序组成。SHA256 值和其余输入见 [data/manifest.json](../data/manifest.json)。文件已在目标机且不便链接时，可在正式入口用 `--source-trace` 和 `--background-trace` 指定本地路径，再核对 SHA256。
 
-目前 prefix 按需恢复会等待当前组所需 H2D 完成后计算其缺失部分。**没有承诺跨组预取流水线，也没有开启 suffix 并行。** 所有三种备份使用相同加载边界与主流程。READY 只代表完成的块，预测计划落后步数、已发布保护步数和每请求实际覆盖区间是不同指标。小预算下某个请求即使计划很新，也可能仍缺大量 KV。
+| 输入 | 源 QPS | 到达顺序 | 生成 |
+| --- | ---: | --- | --- |
+| SQuALITY | 1.5 | 文件原序 | 轨迹目标长度 |
+| ToolAgent | 0.4 | 文件原序 | 轨迹目标长度 |
+| LooGLE | 1.0 | 数据集文档顺序 | `--source-eos`，到 EOS 或满上下文 |
 
-Full 校准为故障源 running 的已物化完整块，不含waiting、未算KV、末尾不足16tokens的块，也不含与活跃请求无关的GPU缓存。相同Hash只计一次。因此1×Full不要求顶满 GPU池。各组实际READY量仍可能由于在途复制、retain历史占用或小幅进度差而不足，应看逐请求区间而不是仅预算标签。
+三个幸存实例各以 0.5 QPS 接收 traceB。按固定间隔开放式到达。LooGLE 正式实验使用 `--source-eos`，正常推理和回放续接沿用 EOS 语义。记录的参考答案长度用于审计。
 
-故障验证仅对源running集合及进度执行。其余实例仍执行同一参考轨迹，但不宣称其块池/输出逐步严格一致。Decode≤3tokens是显式容差，不是KV可以错接；每组必须用它自己对应的已计算/已生成状态续接。
+## 验证目标机
 
-## 阅读代码
+```bash
+bash scripts/run.sh preflight --dataset squality --lmcache on
+"$BENCH_PYTHON" -m unittest discover -s tests -v
+bash scripts/run.sh experiment2 --dataset squality --lmcache on --dry-run --output runs/check_matrix
+bash scripts/run.sh smoke --output runs/migration_smoke
+```
 
-| 文件 | 核心职责 |
+Dry-run 准备真实输入、矩阵和源码快照，用单独目录。没有 GPU 的环境可为 dry-run 加 `--skip-gpu-check`。Smoke 使用四个真实 GPU 实例和微型输入，测试有／无备份的同现场续接一致性，要求加载 CPU KV、完成全部恢复和转发，以及各请求续接 token 哈希一致。正式矩阵另用新目录。检查出错时先看标准输出和 `private/status.json` 的异常项。
+
+## 运行正式实验
+
+```bash
+bash scripts/run_all.sh all runs/paper_local
+```
+
+`all` 可替换为 `squality`、`toolagent` 或 `loogle`。每个数据集依次执行 Overview、实验 1、实验 2。脚本遇到失败停在该套，报告仍可读取。采用同一输出目录和同一套参数时会从已经记录的进度继续。只需要一套或某几场时使用以下入口。
+
+```bash
+bash scripts/run.sh overview --dataset squality --lmcache on --output runs/local_squality_overview
+bash scripts/run.sh experiment1 --dataset squality --lmcache on --output runs/local_squality_exp1
+bash scripts/run.sh experiment2 --dataset loogle --source-eos --lmcache on \
+  --scene 2 3 --output runs/local_loogle_exp2
+```
+
+| 实验 | 固定条件与变化项 | 每数据集恢复组数 |
+| --- | --- | ---: |
+| Overview | DéjàVu 为 `equal/source/request-fifo`，Lumen 为 `prefill-balanced/source/request-fifo`，CoReKV 对应输出中的 `Ours`，使用 `kv-aware/group-ratio/group-prefix-priority`。各跑 0%、20%、50%、80%、100%，全部重算用同场 DéjàVu 的 0% | 45 |
+| 实验 1 | 故障备份为零。分卡为 `equal`、`prefill-balanced`、`kv-aware-no-balanced`、`kv-aware`，排序为 `source`、`shortest`、`group-ratio`，完全交叉 | 36 |
+| 实验 2 | 交叉测试 `equal/source`、`prefill-balanced/source`、`kv-aware/group-ratio`。每种调度下使用 `prefix-first`、源到达顺序 `request-fifo`、新版 `group-prefix-priority`。每场每种调度有一个共享零预算对照和四档正预算 | 117 |
+
+每种拓扑共 594 个三数据集恢复配置。这些数不含参考录制和独立正常性能测量。同机同口径重叠配置可以复用。实验 2 可用 `--kv-only` 只跑 `kv-aware/group-ratio`，或用 `--backup-scales 0.8` 补 80% 档和零预算基线。`--lmcache off`、历史备份策略只在要做额外对照时显式选择。
+
+三套共享 `40960 / 8192 / 256` 上下文、批 token 预算和最大并发序列数，APC 开启，故障备份用 `retain-active`。Full 取每场无 LMCache 参考中源端实际 running 的去重完整 KV 块，预算按整块向下取整。开启 LMCache 时，仅故障源启用，CPU 容量为两倍源 GPU KV 池减去该档的故障备份预算。各预算独立录制对应的 LMCache 参考，同场、同档位的策略共享参考。故障保留源端原生 running 队列的检查点，尚在 waiting 和未来到达的请求按转发路径处理，报告分别统计。
+
+`group-prefix-priority` 按预计恢复队首优先备份各组共享前缀，剩余空间再给私有后缀。故障时锁定已完成预测计划中的分卡与相对队序，对缺席请求按前缀成组追加。新版先避免重复排旧队列，再按可复用前缀估计整组分卡负载，必要时试算拆分。`request-fifo` 和 `prefix-first` 沿用原追加规则。实验 1 的 `shortest` 依据前序请求可共享的前缀决定优先级，实验 1 的故障 CPU READY 为零。
+
+## 运行四实例网络仿真
+
+```bash
+# 一个现场的功能验收
+bash scripts/run.sh experiment2 --dataset loogle --source-eos --lmcache on \
+  --scene 2 --kv-only --backup-scales 0.5 --network-gbps 200 \
+  --output runs/check_network_200/loogle
+# 全部数据集
+bash scripts/run_all.sh all runs/paper_network_200 --network-gbps 200
+```
+
+也可给任意单套命令加 `--network-gbps 200`。测试 100 Gbps 时改参数并使用另一输出目录。四个 vLLM 实例仍在一台机器跑真实推理，仿真一个源端共享出口到三个目的实例。逻辑上目的端 CPU KV 视图在预测刷新时清空；传输清单按本轮计划冻结，由块映射到目的实例，源端块 READY 后按共享链路带宽串行计时。默认预测周期约 16 个引擎步。只允许在故障时已经送达该目的实例、源端仍有有效槽位、且能组成连续前缀的块参与 H2D。未送达的缺口重算，目的 GPU 自有 APC 可用。新版 CoReKV 分配追加请求时读取各目的实例可用的前缀量。
+
+此选项作用于故障回放；在线正常性能测量保留相同的本地 CPU 备份路径。仿真统计在每个组合的 `failure_schedule.md` 和 `private/scene_*/lmcache_*/<预算>/<配置>/result.json`。其中 `plan.network_backup` 记录末轮预测步、选中的目的端副本数、送达数和按目标分卡可用的前缀量。入口模拟的是 KV 传输的带宽、串行化及送达时刻。PCIe、实际 vLLM 执行和 H2D 仍按本机运行，客户端链路、控制面 RTT 与交换机拥塞未建模。
+
+## 继续或拆分任务
+
+- 同一台机器继续同一套。保留输出目录，用原命令重启，已完成的组合会跳过。`private/source` 保存首次运行的冻结代码。换代码、拓扑或数据时另建输出。失败项保存在 `private/status.json`，重启会保留记录。
+- 只负责几个现场。保持 `--scenes 3` 和同一 seed，用 `--scene 2 3` 选择原编号。不同服务器分别用本机目录，每场的各方法一起跑以保持硬件一致。
+- 同机复用已完成项。用 `--reuse-from` 指向同机记录的 Overview 等输出。入口核对代码、输入、GPU、模型路径和网络模式。涉及已替换策略或旧快照时，用原路径保存历史结果，当前版本另跑对应配置。
+- 跨机复用现场。先在有完整现场的机器导出，再用私有通道复制小目录，并在目标机使用 `--reference-from`。目标机跑新的在线和恢复测量。输入、预热、故障采样等参数保持一致，且所选 GPU 能容纳参考中记录的 KV 块容量。故障 ID 或进度核对失败时，改在该机器录新参考并在该参考上配对各方法。
+- 同机配对本地与网络模式。网络命令的 `--reference-from` 可直接指向本地输出目录。更换拓扑会重新计时，参考保留。需要精确配对的档位必须已共享 journal，可在 `failure_schedule.md` 核对。
+
+```bash
+# 源服务器导出一个数据集的参考现场
+"$BENCH_PYTHON" scripts/reference_transfer.py \
+  --from-run runs/paper_local/loogle/overview --output runs/transfer_loogle
+# 私下复制 runs/transfer_loogle 到目标服务器后，只运行分配给目标机的场景
+bash scripts/run.sh experiment2 --dataset loogle --source-eos --lmcache on \
+  --scene 2 3 --network-gbps 200 --reference-from /private/path/transfer_loogle \
+  --output runs/paper_network_200/loogle/experiment2
+```
+
+同一目录的 `private/status.json` 可以查看计划数、完成数与失败原因。正式实验中断后先核对 `current` 项和 GPU 占用。终端运行可使用 Ctrl-C 停止，参考与成功项仍保留。需要退出终端时可以在 tmux 内执行整套命令。
+
+## 汇报结果
+
+| 文件 | 指标 |
 | --- | --- |
-| `experiments.py` | 三种矩阵、目标机参考、Full和LMCache预算、独立在线测速、进度/三报告 |
-| `workload.py` | 配置识别、过滤、到达表、编号与prompt token重建 |
-| `failure_recovery/main.py` | 单组底层CLI参数和校验，保留旧入口 |
-| `failure_recovery/experiment.py` | `run_workers`四进程生命周期；`FailureCoordinator`故障屏障、分发与汇总 |
-| `failure_recovery/engine.py` | `FailureRunner`逐step推理/故障/续接；`PrefailureReplay`参考与故障点校验；LMCache接入 |
-| `failure_recovery/scheduling.py` | equal、balanced、KV组、拆组和卡内排序 |
-| `failure_recovery/cpu_kv.py` | 后台备份、物理槽位/READY目录、GPU引用、H2D恢复及实际Full统计 |
-| `failure_recovery/report.py` / `metrics.py` | 请求/批次报告、TTFO/TTFT/TPOT、稳定性与统计 |
+| `before_failure.md` | 同档位独立在线推理，逐 GPU 输出吞吐、TTFT、TPOT、step 时间 |
+| `failure_schedule.md` | 参考现场、全量和实际预算、分卡、各组与队列、CPU 或网络 KV 覆盖 |
+| `after_recovery.md` | 源故障停止到各请求首个新续接 token 的 TTFO，平均和 P95，以及各 GPU 重算量 |
 
-主要调用链是 `experiments.main → run_matrix → run_workers → worker_main → FailureRunner.run/execute_step`。故障后由 coordinator 调用 scheduling 生成/复用计划，目标 runner 通过 cpu_kv 加载并继续原生step。实验组织不再依赖源机的 `backup_plan_audit.py` 或历史 results/backups 目录。
-
-新入口不会保证目标 A6000 性能与源机相同，也不直接比较旧四卡绝对耗时。确认 GPU 隔离、CPU/NUMA、PCIe带宽和实际工作量后，在同一目标机做配对对照。正式报告保留每场景结果与失败项；统计多现场 P95 时须合并逐请求TTFO重算分位数，不能平均三个P95。
+汇总先核对故障场景、数据顺序、QPS、源码快照、LMCache 模式和网络带宽。跨场景总 P95 用逐请求 TTFO 合并计算。正常推理的 TTFT 从请求计划到达到首 token，和故障恢复 TTFO 分别报告。将实际命令和参考来源跟结果一并记录。

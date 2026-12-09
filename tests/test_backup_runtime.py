@@ -21,7 +21,8 @@ from unittest.mock import patch
 
 from failure_recovery.cpu_kv import (BackgroundKVBackup,SharedKVPool,CheckpointIndex,SourceKVBackup,select_blocks,WallProfile,
     apply_manifest_delta,choose_backup_blocks,extend_prefix_selection,materialize_manifest,predict_backup_queues,
-    reuse_full_prefix_selection,select_group_candidate_rows,select_prefix_rows,GROUP_PLAN_REFRESH_STEPS)
+    reuse_full_prefix_selection,select_group_candidate_rows,select_prefix_rows,GROUP_PLAN_REFRESH_STEPS,
+    QUEUE_BACKUP_POLICIES)
 
 ROOT=Path(__file__).resolve().parent
 
@@ -217,6 +218,14 @@ class SelectiveIndexTests(unittest.TestCase):
         self.assertEqual(list(selected),['ab0','cd0','A1'])
         self.assertEqual(owners,{'A':{0,1},'B':{0},'C':{0},'D':{0}})
 
+    def test_retain_active_prefix_policy_accepts_scheduler_candidate_rows(self):
+        rows = [[(rid, i, 2, f'{rid}{i}', None) for i in range(2)] for rid in ('A', 'B')]
+        result = choose_backup_blocks(
+            [item for row in rows for item in row], 3, 'prefix-first', [], [],
+            candidate_rows=rows, selected={'A0': None}, owners={'A': {0}})
+        self.assertEqual(list(result['selected']), ['A0', 'B0', 'A1'])
+        self.assertEqual(result['owners'], {'A': {0, 1}, 'B': {0}})
+
     def test_recovery_fifo_uses_predicted_order_without_reserving_group_heads(self):
         candidates = [(rid, i, 2, ('shared' if rid in 'AB' and i == 0 else f'{rid}{i}'), None)
                       for rid in ('A', 'B', 'C') for i in range(2)]
@@ -246,6 +255,64 @@ class SelectiveIndexTests(unittest.TestCase):
                                      {'G0':['A','B','C'],'G1':['D']})
         self.assertEqual(list(selected),['shared','D0'])
         self.assertEqual(owners,{'A':{0},'B':{0},'C':{0},'D':{0}})
+
+    def test_priority_finishes_front_group_head_before_next_head_or_tail(self):
+        rows = [[(rid, i, 4, group+str(i) if i < 3 else rid+'tail', None)
+                 for i in range(4)] for rid, group in [('A1','a'),('A2','a'),('B1','b'),('B2','b')]]
+        order = ['B2', 'A1', 'B1', 'A2']
+        groups = {'A':['A1','A2'], 'B':['B1','B2']}
+        flat = [row for request in rows for row in request]
+        for candidate_rows in (None, rows):
+            for capacity, expected in [(4, ['b0','b1','b2','a0']),
+                                       (7, ['b0','b1','b2','a0','a1','a2','B2tail'])]:
+                with self.subTest(fast=candidate_rows is not None, capacity=capacity):
+                    with patch('failure_recovery.cpu_kv.predict_backup_queues', return_value=(order,groups,{})):
+                        result = choose_backup_blocks(flat,capacity,'group-prefix-priority',[],[],
+                            {'survivors':[1,2]},plan_requests=[],candidate_rows=candidate_rows)
+                    self.assertEqual(list(result['selected']), expected)
+                    self.assertEqual(result['owners']['B1'], {0,1,2})
+                    self.assertEqual(result['owners']['A1'], set(range(1 if capacity==4 else 3)))
+        baseline,_ = select_blocks(flat,4,'recovery-queue-fifo',order)
+        self.assertEqual(list(baseline), ['b0','b1','b2','B2tail'])
+
+    def test_priority_retains_active_blocks_and_exposes_shared_heads_when_full(self):
+        rows = [[(rid,i,3,'root' if i==0 else group+str(i),None)
+                 for i in range(3)] for rid,group in [('A1','a'),('A2','a'),('B1','b'),('B2','b')]]
+        groups={'A':['A1','A2'],'B':['B1','B2']}
+        selected,owners=select_group_candidate_rows(rows,3,['B1','A1','B2','A2'],groups,
+            {'root':None,'a1':None},{'A1':{0,1},'A2':{0,1}},sequential=True)
+        self.assertEqual(set(selected),{'root','a1','b1'})
+        self.assertEqual(owners,{'A1':{0,1},'A2':{0,1},'B1':{0,1},'B2':{0,1}})
+
+    def test_priority_fast_path_matches_reference_across_budgets_hashes_and_gaps(self):
+        rng=random.Random(20261129)
+        for _ in range(250):
+            groups={g:[f'{g}:{i}' for i in range(rng.randint(1,6))] for g in range(5)}
+            order=[rid for members in groups.values() for rid in members]
+            rng.shuffle(order)
+            rows=[]
+            for members in groups.values():
+                head=[rng.randrange(3) for _ in range(rng.randrange(10))]
+                for rid in members:
+                    tokens=head+[rng.randrange(5) for _ in range(rng.randrange(10))]
+                    rows.append(tuple((rid,i,0,tuple(tokens[:i+1]),None) for i in range(len(tokens))
+                                      if rng.random()<.95))
+            rng.shuffle(rows)
+            budget=rng.randrange(100)
+            reference,owners=select_blocks([r for request in rows for r in request],budget,
+                                           'group-prefix-priority',order,groups)
+            actual,actual_owners=select_group_candidate_rows(rows,budget,order,groups,sequential=True)
+            self.assertEqual(list(reference),list(actual))
+            self.assertEqual(owners,actual_owners)
+            self.assertLessEqual(len(actual),budget)
+            self.assertTrue(all(p==set(range(len(p))) for p in actual_owners.values()))
+
+    def test_priority_cli_enables_resume_and_registers_queue_policy(self):
+        from failure_recovery.main import parse_args
+        args=parse_args(['--backup-policy','group-prefix-priority','--cpu-kv-backup-bytes','1024'])
+        self.assertEqual(args.backup_policy,'group-prefix-priority')
+        self.assertEqual(args.recovery_mode,'resume')
+        self.assertIn(args.backup_policy,QUEUE_BACKUP_POLICIES)
 
     def test_group_row_selection_matches_original_with_shared_hashes_and_gaps(self):
         rng = random.Random(42)
@@ -445,7 +512,7 @@ class ManifestDeltaTests(unittest.TestCase):
             return dict(bytes=len(slots),begin=SimpleNamespace(elapsed_time=lambda end:1.),end=event)
         transfer.copy=copy
         backup=SourceKVBackup(transfer,policy,mode,oracle,
-            queue_config=dict(survivors=[1,2,3]) if policy=='group-prefix-queue' else None)
+            queue_config=dict(survivors=[1,2,3]) if policy in QUEUE_BACKUP_POLICIES else None)
         wire={}
         def publish():
             for update in backup.updates({rid:rid for rid in scheduler.requests}):
@@ -512,7 +579,8 @@ class ManifestDeltaTests(unittest.TestCase):
             self.assertEqual(entry,before)
 
     def test_ready_holes_and_shared_hash_notify_each_owner(self):
-        for policy in ('full','prefix-first','suffix-first','request-fifo','group-prefix-queue'):
+        for policy in ('full','prefix-first','suffix-first','request-fifo','group-prefix-queue',
+                       'group-prefix-priority','recovery-queue-fifo'):
             backup,wire,publish=self.make_backup(policy)
             requests={rid:self.request(rid,5) for rid in ('A','B')}
             backup.transfer.scheduler.requests=requests
@@ -533,7 +601,8 @@ class ManifestDeltaTests(unittest.TestCase):
 
     def test_fixed_event_replay_matches_legacy_slots_manifests_and_pending_fault(self):
         import random
-        for policy in ('full','prefix-first','suffix-first','request-fifo','group-prefix-queue'):
+        for policy in ('full','prefix-first','suffix-first','request-fifo','group-prefix-queue',
+                       'group-prefix-priority','recovery-queue-fifo'):
             rng=random.Random(17)
             delta,wire,publish=self.make_backup(policy,capacity=19)
             legacy,old_wire,old_publish=self.make_backup(policy,capacity=19,mode='legacy')
@@ -583,7 +652,8 @@ class RetainActivePoolTests(unittest.TestCase):
         self.assertLessEqual(len(backup.index.entries),backup.index.capacity)
 
     def test_reranking_does_not_replace_active_backups(self):
-        for policy in ('request-fifo','prefix-first','group-prefix-queue'):
+        for policy in ('request-fifo','prefix-first','group-prefix-queue',
+                       'group-prefix-priority','recovery-queue-fifo'):
             with self.subTest(policy=policy):
                 backup,wire,publish=self.make_backup(policy)
                 a=ManifestDeltaTests.request('A',4,shared=0)
@@ -714,7 +784,7 @@ class BackgroundBackupTests(unittest.TestCase):
                 else:entry.update(update)
         backup=BackgroundKVBackup(transfer,policy,manifest_mode=mode,ids={'A':'A'},publish=publish,
             model_executor=model_executor,
-            queue_config=dict(survivors=[1,2,3]) if policy=='group-prefix-queue' else None)
+            queue_config=dict(survivors=[1,2,3]) if policy in QUEUE_BACKUP_POLICIES else None)
         return backup,transfer,request,wire
 
     def wait_for(self,predicate,timeout=3):
@@ -814,7 +884,8 @@ class BackgroundBackupTests(unittest.TestCase):
     def test_native_v2_queues_sample_output_before_waking_backup(self):
         from vllm.v1.worker.gpu.async_utils import AsyncOutput
 
-        for policy in ('prefix-first', 'request-fifo', 'group-prefix-queue'):
+        for policy in ('prefix-first', 'request-fifo', 'group-prefix-queue',
+                       'group-prefix-priority', 'recovery-queue-fifo'):
             with self.subTest(policy=policy):
                 output = AsyncOutput.__new__(AsyncOutput)
                 output.get_output = lambda: 'sampled'

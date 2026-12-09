@@ -7,10 +7,12 @@ from decimal import Decimal
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 from pathlib import Path
 import random
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -18,22 +20,29 @@ import tempfile
 import time
 import traceback
 
-from failure_recovery.engine import ReplayContext
+from failure_recovery.engine import ReplayContext, valid_completion
 from failure_recovery.experiment import run_workers
 from failure_recovery.main import parse_args
 from failure_recovery.report import metric_summary, percentile, update_latency
+from scripts.reference_transfer import import_completed, import_references
 from workload import load_probe_traces
 
 ROOT = Path(__file__).resolve().parent
 STRATEGIES = ('equal', 'prefill-balanced', 'kv-aware-no-balanced', 'kv-aware')
 ORDERS = ('source', 'shortest', 'group-ratio')
 PLACEMENTS = (('equal', 'source'), ('prefill-balanced', 'source'), ('kv-aware', 'group-ratio'))
-BACKUPS = ('prefix-first', 'request-fifo', 'group-prefix-queue')
+BACKUPS = ('prefix-first', 'request-fifo', 'group-prefix-queue',
+           'group-prefix-priority', 'recovery-queue-fifo')
+PAPER_BACKUPS = ('prefix-first', 'request-fifo', 'group-prefix-priority')
+PAPER_SCALES = ('0.2', '0.5', '0.8', '1.0')
 METHODS = (('DejaVu', 'equal', 'source', 'request-fifo'),
            ('Lumen', 'prefill-balanced', 'source', 'request-fifo'),
-           ('Ours', 'kv-aware', 'group-ratio', 'group-prefix-queue'))
+           ('Ours', 'kv-aware', 'group-ratio', 'group-prefix-priority'))
 SOURCE_FILES = ('experiments.py', 'workload.py', 'metrics.py',
                 *(f'failure_recovery/{n}.py' for n in ('main', 'experiment', 'engine', 'cpu_kv', 'scheduling', 'report')),
+                'deployment/backup_network.py', 'deployment/group_append_local.py',
+                'deployment/remote_recovery_placement.py',
+                'scripts/reference_transfer.py',
                 'environment/vllm-required.json', 'data/manifest.json')
 
 
@@ -62,7 +71,7 @@ def number(value):
     return None if value is None else f'{value:.2f}'
 
 
-def case_matrix(experiment, modes, kv_only=False):
+def case_matrix(experiment, modes, kv_only=False, backup_policies=None, backup_scales=None):
     """零预算每种调度只跑一次，不重复三个完全相同的备份标签。"""
     cases = []
     for mode in modes:
@@ -70,8 +79,8 @@ def case_matrix(experiment, modes, kv_only=False):
             cases.extend((mode, s, s, o, 'none', '0') for s in STRATEGIES for o in ORDERS)
         elif experiment in ('experiment2', 'smoke'):
             placements = PLACEMENTS[-1:] if kv_only or experiment == 'smoke' else PLACEMENTS
-            scales = ('1.0',) if experiment == 'smoke' else ('0.2', '0.5', '1.0')
-            policies = ('prefix-first',) if experiment == 'smoke' else BACKUPS
+            scales = backup_scales or (('1.0',) if experiment == 'smoke' else PAPER_SCALES)
+            policies = backup_policies or (('prefix-first',) if experiment == 'smoke' else PAPER_BACKUPS)
             for s, o in placements:
                 cases.append((mode, s, s, o, 'none', '0'))
                 cases.extend((mode, s, s, o, p, z) for z in scales for p in policies)
@@ -133,9 +142,11 @@ def native_inference(engine, requests, arrivals, args, start):
             row = requests[cursor]
             rid = row['request_id']
             engine.add_request(rid, {'prompt_token_ids': row['tokens']}, SamplingParams(
-                temperature=0, max_tokens=row['output_length'], ignore_eos=True, detokenize=False))
+                temperature=0, max_tokens=row['output_length'],
+                ignore_eos=row.get('ignore_eos', True), detokenize=False))
             records[rid] = dict(request_id=rid, arrival_s=arrivals[cursor], last_tokens=0,
-                                first_s=None, completed_s=None, output_length=row['output_length'])
+                                first_s=None, completed_s=None, output_length=row['output_length'],
+                                ignore_eos=row.get('ignore_eos', True))
             cursor += 1
             elapsed = time.perf_counter()-start
         if not engine.has_unfinished_requests():
@@ -146,7 +157,8 @@ def native_inference(engine, requests, arrivals, args, start):
         for output in outputs:
             state = records[output.request_id]
             tokens = len(output.outputs[0].token_ids) if output.outputs else 0
-            if output.finished and (tokens != state['output_length'] or output.outputs[0].finish_reason != 'length'):
+            if output.finished and not valid_completion(output.outputs, tokens,
+                    state['output_length'], state['ignore_eos']):
                 raise RuntimeError(f'Unexpected native completion: {output.request_id}')
             update_latency(state, tokens, ended, output.finished)
     pending = [r for r, s in records.items() if s['completed_s'] is None]
@@ -218,7 +230,7 @@ def preflight(cli, modes):
 
 
 def build_args(cli):
-    source_qps = cli.source_qps or (1.5 if cli.dataset == 'squality' else .4)
+    source_qps = cli.source_qps or {'squality': 1.5, 'toolagent': .4, 'loogle': 1.0}[cli.dataset]
     args = parse_args(['--gpus', *map(str, cli.gpus), '--model', str(cli.model),
         '--trace', str(cli.source_trace), '--survivor-trace', str(cli.background_trace),
         '--source-qps', str(source_qps), '--survivor-qps', str(cli.background_qps),
@@ -231,14 +243,18 @@ def build_args(cli):
         '--backup-pool-policy', cli.pool_policy, '--kv-load-policy', 'demand',
         '--kv-restore-mode', 'serial', '--replay-backup-mode', 'async', '--manifest-mode', 'delta'])
     args.source_submission_order = True
+    args.trace_shuffle_seed = getattr(cli, 'trace_shuffle_seed', None)
+    args.source_eos = getattr(cli, 'source_eos', False)
     args.cpu_kv_backup_bytes = 0
     return args
 
 
 def write_reports(out, state):
     config = state['config']
+    network = config.get('cli', {}).get('network_gbps')
+    topology = f'共享出口 {network:g} Gbps 仿真' if network else '源端 CPU 备份'
     head = (f"{config['dataset']} / {config['experiment']}，GPU {config['gpus']}，"
-            f"源 {config['source_qps']} QPS，背景每卡 {config['background_qps']} QPS。\n\n"
+            f"源 {config['source_qps']} QPS，背景每卡 {config['background_qps']} QPS，{topology}。\n\n"
             f"状态：**{state['status']}**；恢复完成 {len(state['results'])}/{state['planned']}；"
             f"异常 {len(state['errors'])}；当前 {state['current']}。\n\n")
     normal = []
@@ -300,15 +316,16 @@ def write_reports(out, state):
 
 def run_matrix(cli, args, requests, arrivals, modes):
     out, private = cli.output, cli.output/'private'
-    cases = case_matrix(cli.experiment, modes, cli.kv_only)
+    cases = case_matrix(cli.experiment, modes, cli.kv_only,
+                        getattr(cli, 'backup_policies', None), getattr(cli, 'backup_scales', None))
     model = json.loads((cli.model/'config.json').read_text())
     text = model.get('text_config') or model
     block_bytes = 16*2*2*text['num_hidden_layers']*text['num_key_value_heads']*text.get(
         'head_dim', text['hidden_size']//text['num_attention_heads'])
-    config = dict(dataset=cli.dataset, experiment=cli.experiment, gpus=cli.gpus,
+    config = dict(dataset=cli.dataset, experiment=cli.experiment, gpus=cli.gpus, host=socket.gethostname(),
         model=str(cli.model), source_qps=args.source_qps, background_qps=args.survivor_qps,
         scenes=cli.scenes, modes=modes, pool_policy=cli.pool_policy, seed=cli.seed,
-        cli={k: str(v) if isinstance(v, Path) else v for k, v in vars(cli).items() if k != 'frozen'},
+        cli={k: str(v) if isinstance(v, Path) else v for k, v in vars(cli).items() if k not in ('frozen', 'scene')},
         source_hashes={n: sha256(ROOT/n) for n in SOURCE_FILES},
         data_hashes={str(p): sha256(p) for p in (cli.source_trace, cli.background_trace)})
     status = private/'status.json'
@@ -317,6 +334,16 @@ def run_matrix(cli, args, requests, arrivals, modes):
         planned=cli.scenes*len(cases))
     if state['config'] != config:
         raise RuntimeError('Output settings/code/input differ; use a new output directory')
+    if not status.exists() and getattr(cli, 'reference_from', None) is not None:
+        import_references(state, cli.reference_from)
+    if not status.exists() and getattr(cli, 'reuse_from', None) is not None:
+        aliases = {label: strategy for label, strategy, _, _ in METHODS}
+        destination_keys = {}
+        for scene in range(1, cli.scenes+1):
+            for mode, label, strategy, order, policy, scale in cases:
+                prefix = f'scene_{scene}/lmcache_{mode}/{scale}'
+                destination_keys[prefix, f'{strategy}_{order}_{policy}'] = f'{prefix}/{label}_{order}_{policy}'
+        import_completed(state, cli.reuse_from, out, destination_keys, aliases)
 
     def publish():
         save(status, state)
@@ -359,6 +386,7 @@ def run_matrix(cli, args, requests, arrivals, modes):
         case.lmcache_source_log = str(log)
         case.capture_actual_full, case.calibration_block_bytes = True, block_bytes
         case.measure_prefailure_wall, case.measure_normal_steps = True, online
+        case.network_gbps = getattr(cli, 'network_gbps', None) if context and context.fault_only else None
         if native:
             case.max_duration = ref['failure_s']
         capture = {}
@@ -376,6 +404,8 @@ def run_matrix(cli, args, requests, arrivals, modes):
     rng = random.Random(cli.seed)
     targets = [args.warmup+rng.uniform(*args.failure_delay) for _ in range(cli.scenes)]
     for scene, target in enumerate(targets, 1):
+        if getattr(cli, 'scene', None) and scene not in cli.scene:
+            continue
         def record(key, base, lm_bytes=0):
             directory = private/'references'/key
             journal = directory/'journal'
@@ -431,6 +461,9 @@ def run_matrix(cli, args, requests, arrivals, modes):
                     raise RuntimeError('Recovery or forwarded requests did not finish')
                 rows = capture['after']['recovery_requests']
                 loaded = summary.get('cpu_kv', {}).get('loaded_tokens', 0)
+                network = capture['plan'].get('network_backup')
+                if network and loaded > network.get('assigned_remote_prefix_tokens', 0):
+                    raise RuntimeError('Loaded more tokens than the delivered remote prefixes')
                 if cli.experiment == 'smoke' and budget and not loaded:
                     raise RuntimeError('Smoke test did not actually load any CPU KV')
                 continuations = {r['original_request_id']: r['continuation_sha256'] for r in rows}
@@ -449,6 +482,16 @@ def run_matrix(cli, args, requests, arrivals, modes):
                 return result
 
             attempt('results', key, recover)
+    if getattr(cli, 'scene', None):
+        complete = all(f'scene_{scene}/lmcache_{mode}/{scale}/{label}_{order}_{policy}' in state['results']
+                       for scene in cli.scene for mode, label, _, order, policy, scale in cases)
+        selected_errors = {str(scene) for scene in cli.scene} | {f'scene_{scene}' for scene in cli.scene}
+        complete = complete and not any(key.split('/')[1] in selected_errors for key in state['errors'])
+        state.update(status='指定场景执行结束' if complete else '指定场景存在失败或未完成项', current='—')
+        publish()
+        if not complete:
+            raise SystemExit(1)
+        return
     state.update(status='全部完成' if len(state['results']) == state['planned'] and not state['errors']
                  else '存在失败或未完成项', current='—')
     publish()
@@ -459,15 +502,20 @@ def run_matrix(cli, args, requests, arrivals, modes):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('experiment', choices=('preflight', 'overview', 'experiment1', 'experiment2', 'smoke'))
-    parser.add_argument('--dataset', choices=('squality', 'toolagent'), default='squality')
+    parser.add_argument('--dataset', choices=('squality', 'toolagent', 'loogle'), default='squality')
     parser.add_argument('--gpus', nargs=4, type=int, default=list(map(int, os.getenv('GPUS', '0 1 2 3').split())))
     parser.add_argument('--model', type=Path, default=Path(os.getenv('MODEL', ROOT/'models/Qwen3-8B')))
     parser.add_argument('--source-trace', type=Path)
     parser.add_argument('--background-trace', type=Path, default=ROOT/'data/qwen_traceB_blksz_16.jsonl')
     parser.add_argument('--source-qps', type=float)
+    parser.add_argument('--source-eos', action='store_true',
+                        help='Use native EOS for the LooGLE source within the remaining context')
+    parser.add_argument('--trace-shuffle-seed', type=int,
+                        help='Shuffle eligible source requests before constant arrivals; background order stays fixed')
     parser.add_argument('--background-qps', type=float, default=.5)
     parser.add_argument('--lmcache', choices=('default', 'on', 'off', 'both'), default='default')
     parser.add_argument('--scenes', type=int, default=3)
+    parser.add_argument('--scene', nargs='+', type=int, help='Run only the indicated scene IDs from the fixed matrix')
     parser.add_argument('--seed', type=int, default=20261022)
     parser.add_argument('--warmup', type=float, default=60)
     parser.add_argument('--window', type=float, default=60)
@@ -479,25 +527,57 @@ def main(argv=None):
     parser.add_argument('--max-num-seqs', type=int, default=256)
     parser.add_argument('--gpu-util', type=float, default=.90)
     parser.add_argument('--pool-policy', choices=('retain-active', 'reselect'), default='retain-active')
-    parser.add_argument('--kv-only', action='store_true', help='实验2仅跑kv-aware/group-ratio，共10组/现场')
+    parser.add_argument('--kv-only', action='store_true', help='实验2仅跑 kv-aware/group-ratio')
+    parser.add_argument('--backup-policies', nargs='+', choices=BACKUPS,
+                        help='仅实验2/smoke：选择备份策略；零备份基线始终保留')
+    parser.add_argument('--backup-scales', nargs='+', choices=PAPER_SCALES,
+                        help='仅实验2/smoke：选择正预算档位；零备份基线始终保留')
+    parser.add_argument('--network-gbps', type=float,
+                        help='Emulate a shared source egress for destination KV delivery during fault replays')
+    reuse = parser.add_mutually_exclusive_group()
+    reuse.add_argument('--reference-from', type=Path, help='Read fault journals from a run or portable reference bundle')
+    reuse.add_argument('--reuse-from', type=Path, help='Reuse compatible references and timings from a run on this host')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--skip-gpu-check', action='store_true', help='仅preflight/dry-run可用')
     parser.add_argument('--no-wait', action='store_true', help='GPU被占用时记录本项失败并继续，不等待')
     parser.add_argument('--frozen', action='store_true', help=argparse.SUPPRESS)
     cli = parser.parse_args(argv)
+    if cli.backup_policies is not None or cli.backup_scales is not None:
+        if cli.experiment not in ('experiment2', 'smoke'):
+            parser.error('--backup-policies/--backup-scales only apply to experiment2/smoke')
+        for name in ('backup_policies','backup_scales'):
+            values=getattr(cli,name)
+            if values is not None and len(set(values)) != len(values):
+                parser.error('--'+name.replace('_','-')+' must not contain duplicates')
     if cli.scenes < 1 or len(cli.gpus) != 4 or len(set(cli.gpus)) != 4 or min(cli.gpus) < 0:
         parser.error('Require positive scenes and four distinct GPU indices')
+    if cli.scene and (cli.experiment not in ('overview', 'experiment1', 'experiment2')
+                      or not set(cli.scene) <= set(range(1, cli.scenes + 1))):
+        parser.error('--scene must identify scenes in the selected formal matrix')
+    if cli.network_gbps is not None and (not math.isfinite(cli.network_gbps) or cli.network_gbps <= 0):
+        parser.error('--network-gbps must be positive and finite')
+    if (cli.reference_from or cli.reuse_from) and cli.experiment not in ('overview', 'experiment1', 'experiment2'):
+        parser.error('Reference import applies to formal experiments')
+    for name in ('reference_from','reuse_from'):
+        if (source := getattr(cli,name)) is not None:
+            setattr(cli,name,source.expanduser().resolve())
     if cli.skip_gpu_check and not (cli.dry_run or cli.experiment == 'preflight'):
         parser.error('--skip-gpu-check only applies to preflight/dry-run')
     if cli.source_qps is not None and cli.source_qps <= 0:
         parser.error('--source-qps must be positive')
+    if cli.source_eos and cli.dataset != 'loogle':
+        parser.error('--source-eos applies to LooGLE')
+    if cli.dataset == 'loogle' and cli.experiment not in ('preflight', 'smoke') and (
+            not cli.source_eos and (cli.source_qps is None or cli.trace_shuffle_seed is None)):
+        parser.error('Use --source-eos for document-order LooGLE, or set the QPS and shuffle seed for fixed output')
     cli.model = cli.model.expanduser().resolve()
-    cli.source_trace = (cli.source_trace or ROOT/('data/SQuALITY/processed_all/squality_requests.jsonl'
-                        if cli.dataset == 'squality' else 'data/toolagent_trace.jsonl')).expanduser().resolve()
+    default_traces = {'squality':'data/SQuALITY/processed_all/squality_requests.jsonl',
+                      'toolagent':'data/toolagent_trace.jsonl',
+                      'loogle':'data/loogle/loogle_tokens.jsonl'}
+    cli.source_trace = (cli.source_trace or ROOT/default_traces[cli.dataset]).expanduser().resolve()
     cli.background_trace = cli.background_trace.expanduser().resolve()
-    selected = cli.lmcache if cli.lmcache != 'default' else (
-        'both' if cli.experiment in ('overview', 'preflight') else 'on' if cli.experiment == 'experiment1' else 'off')
+    selected = cli.lmcache if cli.lmcache != 'default' else ('off' if cli.experiment == 'smoke' else 'on')
     modes = ['off', 'on'] if selected == 'both' else [selected]
     os.environ.update(VLLM_BATCH_INVARIANT='1', TOKENIZERS_PARALLELISM='false')
     if os.getenv('PYTHONHASHSEED') != '0':
@@ -533,6 +613,7 @@ def main(argv=None):
         cli.warmup, cli.window, cli.failure_delay, cli.duration = 0., 1., [1., 1.], 4.
         cli.max_model_len, cli.batch_tokens, cli.max_num_seqs = 2048, 512, 8
         cli.lmcache, modes = 'off', ['off']
+        cli.source_eos = False
     args = build_args(cli)
     with tempfile.TemporaryDirectory(prefix='failure_inputs_') as temporary:
         requests, arrivals = load_probe_traces(args, Path(temporary))

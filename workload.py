@@ -218,6 +218,11 @@ def load_probe_traces(args, output):
         tagged = [dict(row, request_id=f"{prefix}{row['source_index']:05d}",
                        workers=workers, trace_label=label, trace_file=local.trace,
                        trace_block_tokens=local.trace_block_tokens, cache_salt=None) for row in rows]
+        if prefix == 'TA' and getattr(args, 'source_eos', False):
+            for row in tagged:
+                row['reference_output_length'] = row['output_length']
+                row['output_length'] = local.max_model_len - row['input_length']
+                row['ignore_eos'] = False
         with (directory/'requests.jsonl').open('w') as stream:
             for row in tagged:
                 stream.write(json.dumps(row)+'\n')
@@ -225,6 +230,7 @@ def load_probe_traces(args, output):
                         workers=workers, cache_salt=None, trace_block_tokens=local.trace_block_tokens,
                         trace_time_unit=local.trace_time_unit, planned_requests=len(tagged),
                         trace_format=local.trace_format,
+                        trace_shuffle_seed=getattr(local, 'trace_shuffle_seed', None),
                         per_instance_qps=rate)
         (directory/'config.json').write_text(json.dumps(metadata, indent=2)+'\n')
         inputs.append(metadata)

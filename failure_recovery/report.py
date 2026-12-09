@@ -293,6 +293,10 @@ def failure_markdown(name, data):
             parts.append(f"最小共享前缀：{data['kv_min_shared_tokens']} tokens。")
         order = data.get('recovery_order','source')
         parts.append(f'目标实例内队列顺序：`{order}`；全部请求直接入队，无外层组内等待。')
+        if (network := data.get('network_backup')) is not None:
+            parts.append(f"KV 网络仿真为 {network['gbps']:g} Gbps 共享源端出口。"
+                         f"故障前送达 {network['arrived_copies']} / {network['selected_copies']} 份当前轮 KV 块。"
+                         '各目标使用已送达本实例的连续前缀。')
         if data.get('recovery_placement_policy')=='fixed-prefix':
             parts.append('在线预测固定旧请求的目标；新请求先比较本目标活跃请求可提供的共享前缀，'
                          '前缀相同时选择预计补算负载最小的实例。卡内仍执行配置的排序规则。')
@@ -311,7 +315,11 @@ def failure_markdown(name, data):
             parts.append(f"计划来源：{method}；故障时校验/计算耗时："
                          f"{number(data['recovery_scheduling_ms'])} ms。")
             if data.get('recovery_new_requests'):
-                rule=('按共享前缀优先、预计补算负载次优分配'
+                rule=(('按共享前缀成组，比较扣除目标端已送达前缀后的预计补算负载，必要时拆分'
+                       if network is not None else
+                       '按共享前缀成组，比较扣除 READY CPU 前缀后的预计补算负载，必要时拆分')
+                      if data.get('recovery_append_policy')=='group-aware' else
+                      '按共享前缀优先、预计补算负载次优分配'
                       if data.get('recovery_append_policy')=='prefix-then-load' else
                       '按 source 顺序 equal 轮询，不比较负载'
                       if data.get('recovery_append_policy')=='equal' else

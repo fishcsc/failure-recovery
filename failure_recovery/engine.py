@@ -284,6 +284,14 @@ def recovery_input(checkpoint, mode):
     return checkpoint['prompt_token_ids']+generated, remaining
 
 
+def valid_completion(outputs, tokens, output_limit, ignore_eos=True):
+    if not outputs or not 0 < tokens <= output_limit:
+        return False
+    reason = outputs[0].finish_reason
+    return ((reason == 'length' and tokens == output_limit)
+            or (not ignore_eos and reason == 'stop'))
+
+
 def promote_recoveries(scheduler, recovery_order):
     """仅把仍在等待的恢复请求按 recovery_order 提到队首，不移动 running。"""
     if not recovery_order:
@@ -592,7 +600,7 @@ class FailureRunner:
         self.restore_timing=None
         self.recovery_batch_id = 0
         self.join_deferred=[]
-        self.cpu_transfer = self.cpu_backup = self.cpu_snapshot = None
+        self.cpu_transfer = self.cpu_backup = self.cpu_snapshot = self.backup_network = None
         self.step_cpu_ops = None
         self.original_schedule = self.scheduler.schedule
         self.original_select = self.scheduler._select_waiting_queue_for_scheduling
@@ -644,6 +652,11 @@ class FailureRunner:
                         backup_options.update(ids=self.internal_ids, publish=self.send_cpu_metadata)
                         if policy in PREFIX_BACKUP_POLICIES:
                             backup_options['model_executor'] = self.engine.engine_core.engine_core.model_executor
+                        if getattr(self.args, 'network_gbps', None) is not None:
+                            from deployment.backup_network import BackupNetwork
+
+                            self.backup_network = BackupNetwork()
+                            backup_options['observe_publication'] = self.backup_network.observe
                     self.cpu_backup = backup_class(self.cpu_transfer,policy,
                         getattr(self.args,'manifest_mode','delta'),getattr(self.args,'manifest_debug_oracle',False),
                         queue_config=dict(survivors=list(range(1,self.args.instances)),
@@ -694,7 +707,7 @@ class FailureRunner:
                         internal = self.engine.add_request(row['request_id'], dict(prompt_token_ids=row['tokens']),
                                                       self.sampling_params(temperature=0,
                                                                      max_tokens=row['output_length'],
-                                                                     ignore_eos=True, detokenize=False))
+                                                                     ignore_eos=row.get('ignore_eos', True), detokenize=False))
                         self.internal_ids[internal] = row['request_id']
                         if self.backup_arrivals is not None:
                             self.backup_arrivals[internal] = self.arrivals[self.cursor]
@@ -880,6 +893,8 @@ class FailureRunner:
                     first_s=None, completed_s=None, last_token_s=None, last_tokens=0,
                     ttft_ms=None, tpot_ms=None, arrival_epoch=None, first_epoch=None,
                     completion_epoch=None, status='unfinished')
+        if not row.get('ignore_eos', True):
+            state['ignore_eos'] = False
         if row.get('is_forwarded'):
             state.update(is_forwarded=True, original_request_id=row['original_request_id'],
                          source_worker=0, source_gpu=self.args.gpus[0], target_worker=self.worker, target_gpu=self.gpu,
@@ -949,6 +964,8 @@ class FailureRunner:
                     prompt_token_ids=row['tokens'], generated_token_ids=generated,
                     source_arrival_s=state['arrival_s'], source_first_s=state['first_s'],
                     source_last_token_s=state['last_token_s']))
+                if not row.get('ignore_eos', True):
+                    checkpoints[-1]['ignore_eos'] = False
                 if self.args.recovery_scheduler == 'recompute-balanced':
                     checkpoints[-1]['recovery_block_keys'] = SourceKVBackup.request_keys(request)
                 if self.cpu_snapshot is not None:
@@ -1006,6 +1023,8 @@ class FailureRunner:
             from .cpu_kv import collect_actual_full
             before['actual_full_kv'] = collect_actual_full(
                 self.scheduler, self.internal_ids, self.args.calibration_block_bytes)
+        if getattr(self, 'backup_network', None) is not None:
+            before['_backup_network'] = self.backup_network.at_fault(before, self.args.network_gbps)
         return before
 
     def enter_failure_barrier(self, now):
@@ -1050,12 +1069,14 @@ class FailureRunner:
                        trace_file=checkpoint.get('trace_file', self.args.trace),
                        input_length=len(tokens), output_length=remaining,
                        original_request_id=checkpoint['request_id'], is_recovery=True)
+            if not checkpoint.get('ignore_eos', True):
+                row['ignore_eos'] = False
             self.manifest[rid] = row
             enqueued = time.perf_counter()-self.start
             # 恢复输入已经包含旧输出；这里等的是本次恢复后的第一个新 token，不是重放旧答案。
             # 全部按选定顺序直接进入 vLLM；缓存命中由原生调度器判断。
             internal = self.engine.add_request(rid,dict(prompt_token_ids=tokens),self.sampling_params(
-                temperature=0,max_tokens=remaining,ignore_eos=True,detokenize=False))
+                temperature=0,max_tokens=remaining,ignore_eos=row.get('ignore_eos', True),detokenize=False))
             if getattr(self.scheduler.requests[internal],'cache_salt',None) is not None:
                 raise RuntimeError('Recovery request unexpectedly entered an isolated cache namespace')
             self.internal_ids[internal] = rid
@@ -1274,10 +1295,13 @@ class FailureRunner:
                         metadata_updates.append(dict(request_id=result.request_id,
                             new_tokens=(list(result.outputs[0].token_ids[state['last_tokens']:]) if result.outputs else []),
                             completed=result.finished))
-                    if result.finished and (not result.outputs
-                                            or result.outputs[0].finish_reason != 'length'
-                                            or tokens != state['output_length']):
+                    if result.finished and not valid_completion(result.outputs, tokens,
+                            state['output_length'], state.get('ignore_eos', True)):
                         raise RuntimeError(f'Unexpected completion: {result.request_id}')
+                    if result.finished and not state.get('ignore_eos', True):
+                        state['finish_reason'] = result.outputs[0].finish_reason
+                        state['eos_only_after_resume'] = bool(state.get('is_recovery')
+                            and tokens == 1 and state['finish_reason'] == 'stop')
                     first = update_latency(state, tokens, ended, result.finished)
                     if output_clock is not None:
                         if first:

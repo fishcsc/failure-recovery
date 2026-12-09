@@ -21,7 +21,8 @@ import time
 from types import SimpleNamespace
 
 
-QUEUE_BACKUP_POLICIES = frozenset(('recovery-queue-fifo', 'group-prefix-queue'))
+GROUP_HEAD_BACKUP_POLICIES = frozenset(('group-prefix-queue', 'group-prefix-priority'))
+QUEUE_BACKUP_POLICIES = GROUP_HEAD_BACKUP_POLICIES | {'recovery-queue-fifo'}
 PREFIX_BACKUP_POLICIES = frozenset(('prefix-first', 'request-fifo')) | QUEUE_BACKUP_POLICIES
 GROUP_PLAN_REFRESH_STEPS = 16  # 一个 Decode KV 块的生成周期。
 
@@ -283,10 +284,12 @@ def select_request_fifo(candidates, capacity, request_order, selected=None, owne
     return selected,owners
 
 
-def select_group_prefix_queue(candidates, capacity, request_order, groups, selected=None, owners=None):
+def select_group_prefix_queue(candidates, capacity, request_order, groups, selected=None, owners=None,
+                              *, sequential=False):
     """先覆盖各共享组的公共前缀，再按预测目标队列补齐请求，返回选块和位置表。
 
-    先按前缀深度轮转各组，避免一个长前缀独占预算；单成员组在第二阶段竞争。
+    默认按前缀深度轮转各组；sequential 按队列中首次出现的组逐组补齐公共前缀。
+    全部公共前缀处理后才补请求私有部分，单成员组在第二阶段竞争。
     只用当前 running 的已计算块，不预知未来故障现场，Hash 全局去重。
     """
     by_request={}
@@ -307,6 +310,20 @@ def select_group_prefix_queue(candidates, capacity, request_order, groups, selec
             heads.append((available,length))
     selected={} if selected is None else selected
     owners={} if owners is None else owners
+    if sequential:
+        ranks = {rid: index for index, rid in enumerate(request_order)}
+        heads.sort(key=lambda head: min(ranks.get(rows[0][0], len(ranks)) for rows in head[0]))
+        for available, length in heads:
+            for position in range(length):
+                rows = [blocks[position] for blocks in available]
+                key = rows[0][3]
+                if ((key not in selected and len(selected) >= capacity)
+                        or any(len(owners.get(row[0], ())) < position for row in rows)):
+                    break
+                selected.setdefault(key, rows[0][4])
+                for rid, _, _, _, _ in rows:
+                    owners.setdefault(rid, set()).add(position)
+        return select_request_fifo(candidates, capacity, request_order, selected, owners)
     # 各组按深度轮转，顺序与旧的 heads 全量排序相同，不构造所有层的中间行。
     position=0
     while heads:
@@ -326,7 +343,8 @@ def select_group_prefix_queue(candidates, capacity, request_order, groups, selec
     return select_request_fifo(candidates,capacity,request_order,selected,owners)
 
 
-def select_group_candidate_rows(candidate_rows, capacity, request_order, groups, selected=None, owners=None):
+def select_group_candidate_rows(candidate_rows, capacity, request_order, groups, selected=None, owners=None,
+                                *, sequential=False):
     """在后台的有序页表上执行同一套两阶段选块，复用原生链式 Hash。"""
     by_request = {rows[0][0]: rows for rows in candidate_rows if rows}
     heads = []
@@ -351,6 +369,20 @@ def select_group_candidate_rows(candidate_rows, capacity, request_order, groups,
     selected = {} if selected is None else selected
     owners = {} if owners is None else owners
     lengths = {rid: len(positions) for rid, positions in owners.items()}
+    if sequential:
+        ranks = {rid: index for index, rid in enumerate(request_order)}
+        heads.sort(key=lambda head: min(ranks.get(rid, len(ranks)) for rid in head[0]))
+        for members, rows, length in heads:
+            end = 0
+            for position in range(length):
+                key, block = rows[position][3:]
+                if key not in selected and len(selected) >= capacity:
+                    break
+                selected.setdefault(key, block)
+                end = position + 1
+            for rid in members:
+                lengths[rid] = max(lengths.get(rid, 0), end)
+        heads = []
     position = 0
     while heads:
         remaining = []
@@ -434,10 +466,11 @@ def select_blocks(candidates, capacity, policy, request_order=None, groups=None,
     """
     if policy == 'request-fifo' or policy in QUEUE_BACKUP_POLICIES:
         order=request_order if request_order is not None else list(dict.fromkeys(c[0] for c in candidates))
-        if policy=='group-prefix-queue':
+        if policy in GROUP_HEAD_BACKUP_POLICIES:
             if groups is None:
                 raise ValueError('Group-prefix backup needs predicted live groups')
-            return select_group_prefix_queue(candidates,capacity,order,groups,selected,owners)
+            return select_group_prefix_queue(candidates,capacity,order,groups,selected,owners,
+                                             sequential=policy=='group-prefix-priority')
         return select_request_fifo(candidates,capacity,order,selected,owners)
     if policy not in ('prefix-first','suffix-first'):
         raise ValueError('Unknown selective backup policy')
@@ -588,12 +621,13 @@ def choose_backup_blocks(candidates, capacity, policy, requests, running, queue_
             groups = {group: [rid for rid in members if rid in live]
                       for group, members in groups.items()}
     with profiler.stage('block_selection'):
-        if candidate_rows is None:
+        if candidate_rows is None or policy not in QUEUE_BACKUP_POLICIES | {'request-fifo'}:
             selected,owners=select_blocks(candidates,capacity,policy,order,groups,selected,owners)
         else:
             # 恢复队列 FIFO 直接走第二阶段。两种策略共用预测队列和物理块去重。
             selected,owners=select_group_candidate_rows(candidate_rows,capacity,order,
-                groups if policy=='group-prefix-queue' else {},selected,owners)
+                groups if policy in GROUP_HEAD_BACKUP_POLICIES else {},selected,owners,
+                sequential=policy=='group-prefix-priority')
     return dict(selected=selected,owners=owners,plan=plan,prediction_ms=prediction_ms,
                 prediction_cache=prediction_cache)
 
@@ -1905,8 +1939,9 @@ class BackgroundKVBackup:
     """
     def __init__(self, transfer, policy='full', manifest_mode='delta', debug_oracle=False,
                  queue_config=None, *, ids, publish, model_executor=None, pool_policy='reselect',
-                 placement_policy='replan'):
+                 placement_policy='replan', observe_publication=None):
         self.transfer, self.ids, self.publish = transfer, ids, publish
+        self.observe_publication = observe_publication
         self.profiler = transfer.profiler
         self.background_profile = WallProfile(self.profiler.enabled)
         self.pending = Queue(maxsize=1)
@@ -2311,6 +2346,8 @@ class BackgroundKVBackup:
                     if rid in self.visible and self.visible[rid]['blocks_by_position']:
                         self.protected_steps[rid]=self.processed_step
             self.progress = (self.completed_step, stats['ready_unique_bytes'], stats['completed_store_bytes'])
+        if self.observe_publication is not None:
+            self.observe_publication(self)
 
     def _run(self):
         device = self.transfer.views[0].device if self.transfer.views else None

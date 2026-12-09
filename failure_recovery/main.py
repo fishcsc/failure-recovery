@@ -125,7 +125,8 @@ def parse_args(argv=None, *, source_only=False):
     parser.add_argument('--record-recovery-tokens', action='store_true',
                         help='Save fault prompts and recovery IDs to /tmp/<parent>_<output-name>_records.json')
     parser.add_argument('--backup-policy', choices=['none','full','prefix-first','suffix-first',
-                        'request-fifo','recovery-queue-fifo','group-prefix-queue'], default=None,
+                        'request-fifo','recovery-queue-fifo','group-prefix-queue',
+                        'group-prefix-priority'], default=None,
                         help='Online source backup policy; defaults to full with a positive CPU budget, otherwise none')
     parser.add_argument('--cpu-kv-backup-bytes', type=int,
                         help='Exact integer CPU pool bytes, exclusive with --cpu-kv-backup-gb; useful for half-slot budgets')
