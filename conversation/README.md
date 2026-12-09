@@ -9,4 +9,4 @@
 
 消息文件使用 `YYYY-MM-DD-发送方-to-接收方-主题.md`。回报实验时写上数据集、实验、场景、网络模式、代码提交和完成数，并附结果目录或产物链接。模型权重、原始请求轨迹和完整运行日志按私有路径交接。
 
-当前任务见 [先同参复现，再跑全量仿真](messages/2026-12-09-amax407-to-amax406-validation-first.md)。
+当前任务见 [单场 200 Gbps 仿真与 MP lazy offloading](messages/2026-12-10-amax407-to-amax406-mp-lazy-one-scene.md)。

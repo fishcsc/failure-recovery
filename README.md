@@ -50,6 +50,12 @@ bash scripts/run_all.sh all runs/paper_network_200 --network-gbps 200
 
 也可以逐套在 `scripts/run.sh` 增加该参数。需要与本地 CPU 版本配对时，用 `--reference-from` 载入同现场 journal，具体见 [迁移说明](docs/MIGRATION.md#继续或拆分任务)。
 
+### LMCache MP lazy offloading
+
+正式入口加 `--lmcache-backend mp-lazy` 可启用 `LMCacheMPConnector` 的
+`EVICTION_AWARE` lazy offloading。使用新的输出目录录制 MP 参考。
+单场四卡验收、200 Gbps 仿真和启动命令见 [amax406 单场仿真任务单](conversation/messages/2026-12-10-amax407-to-amax406-mp-lazy-one-scene.md)。
+
 ## 配置与结果
 
 | 实验 | 每个故障现场 | 每个数据集三场恢复组数 |

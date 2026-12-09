@@ -41,6 +41,8 @@ def import_references(state, directory):
     if any(origin[key] != target[key] for key in TRACE_SETTINGS):
         raise ValueError(f'Reference workload differs from this run: {directory}')
     origin_cli, target_cli = origin['cli'], target['cli']
+    if origin_cli.get('lmcache_backend', 'v1') != target_cli.get('lmcache_backend', 'v1'):
+        raise ValueError('The LMCache backend differs. Record new references for the selected backend.')
     if any(origin_cli.get(key) != target_cli.get(key) for key in ENGINE_SETTINGS if key != 'source_eos') or (
             bool(origin_cli.get('source_eos')) != bool(target_cli.get('source_eos'))):
         raise ValueError(f'Reference settings differ from this run: {directory}')

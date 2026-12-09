@@ -1,10 +1,10 @@
 {
-  "version": "corekv-paper-20261209",
+  "version": "corekv-paper-20261210-mp-lazy",
   "branches": [
     "main",
     "current"
   ],
-  "prior_repository_commit": "f3c8bbe3c71da75593e4e136f5415cca9e903381",
+  "prior_repository_commit": "231dfb953c5816d7f0380176cba7d3fb82e8710e",
   "entrypoint": "scripts/run.sh",
   "handoff": "AGENT_HANDOFF.md",
   "files": {
@@ -17,8 +17,8 @@
       "sha256": "3674aeb45057239c5c7defa536a876e838a8e526f8be4692d64d64e9775f6292"
     },
     "README.md": {
-      "bytes": 3889,
-      "sha256": "df699d54a9e13edaada5b6e5b8677a1a043914bfa657266263dd68be6ddca425"
+      "bytes": 4244,
+      "sha256": "a3a59cc516398e89cb911274116b3dcf1008f8e1949862e14b9bc4ccbff593f6"
     },
     "VALIDATION.md": {
       "bytes": 3653,
@@ -39,6 +39,10 @@
     "deployment/group_append_local.py": {
       "bytes": 3393,
       "sha256": "2369fa0d2582eb314cba0a1680c36dfb674d502aa176b78c009c88e63a245d70"
+    },
+    "deployment/lmcache_mp.py": {
+      "bytes": 3336,
+      "sha256": "6fb70845cc679dca436fdd802ae9d003cadb18fb61ab985a584338833344b0cb"
     },
     "deployment/remote_recovery_placement.py": {
       "bytes": 6143,
@@ -65,16 +69,16 @@
       "sha256": "c06f4d539989cab26790b7d8730fff2bb1ae272cd2c91acbafdcc32981aab518"
     },
     "experiments.py": {
-      "bytes": 37546,
-      "sha256": "5e61a2e8218b684923a5fe044c7a1a6cc9355b4e36913b6c38046062b1f2ba1a"
+      "bytes": 38898,
+      "sha256": "1ce41f8aecbb70d7ce37b8a9a674034c2bd51e3c1abb36d66bf1f753b7382a3a"
     },
     "failure_recovery/cpu_kv.py": {
       "bytes": 133910,
       "sha256": "a57e68cef9a81618f92340e9cb349cb18a3bea012d0eaac3c7bcdd493c73be6b"
     },
     "failure_recovery/engine.py": {
-      "bytes": 88418,
-      "sha256": "e58100dfd808b05a611e4f9b7a220846f447dc9112bbe62f89bd8b9989084416"
+      "bytes": 88910,
+      "sha256": "aad6a4f7ab88a3843437750cfb70d9183fb454679f664aa09fa3bd42ccbdf43b"
     },
     "failure_recovery/experiment.py": {
       "bytes": 45235,
@@ -105,8 +109,8 @@
       "sha256": "2e1a470224576628c28c424f8e0bf5469c6133ee07dc16f9c33d21b150a28b0d"
     },
     "scripts/reference_transfer.py": {
-      "bytes": 5668,
-      "sha256": "13c8a191941dd7f4c6a27d5ab46135796da7b22ef4429052df37d1f8d78c011e"
+      "bytes": 5864,
+      "sha256": "41bd160cf35928aabceafe511f4122be95dde710dd4e16c5826e66a612e25754"
     },
     "scripts/run.sh": {
       "bytes": 444,
@@ -125,8 +129,8 @@
       "sha256": "9c205efc5dc7f49b02350ba839532f45ef191d72df7b0a3e5828ca352af1f4d9"
     },
     "tests/test_portable_experiments.py": {
-      "bytes": 15805,
-      "sha256": "5953a411bb31841cacd27bf10b3f5764e1e58f0fd8244f6b4a1ac42e2f7854a8"
+      "bytes": 18239,
+      "sha256": "bca32182765523d5c96f63697ec15f872dfdb128cd94bd01c5e03a30bb55b526"
     },
     "tests/test_remote_recovery_placement.py": {
       "bytes": 3710,

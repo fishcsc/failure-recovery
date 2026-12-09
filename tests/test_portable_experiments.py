@@ -11,13 +11,51 @@ from unittest.mock import patch
 
 import experiments as e
 from deployment.backup_network import BackupNetwork, mask_assignments, remote_prefix_credits
+from deployment.lmcache_mp import CONNECTOR_MODULE, cache_server, connector_settings, verify_connector
 from scripts import prepare_data as data_setup
+from scripts import reference_transfer
 from failure_recovery import scheduling as s
 from failure_recovery.cpu_kv import collect_actual_full
 from failure_recovery.engine import FailureRunner, valid_completion
 
 
 class PortableExperimentsTests(unittest.TestCase):
+    def test_mp_server_lifecycle_and_lazy_connector_configuration(self):
+        process = NS(poll=lambda: None, terminate=unittest.mock.Mock(), wait=unittest.mock.Mock())
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('deployment.lmcache_mp.free_port', side_effect=[12678, 12679]), \
+                patch('deployment.lmcache_mp.subprocess.Popen', return_value=process) as start, \
+                patch('deployment.lmcache_mp.urlopen'), \
+                patch('deployment.lmcache_mp.socket.create_connection'):
+            with cache_server(Path(directory), 8*1024**3, 4) as port:
+                self.assertEqual(port, 12678)
+                command, = start.call_args.args
+                self.assertEqual(command[command.index('--l1-size-gb')+1], '8.0')
+                self.assertEqual(start.call_args.kwargs['env']['CUDA_VISIBLE_DEVICES'], '4')
+            process.terminate.assert_called_once()
+            process.wait.assert_called_once_with(timeout=15)
+
+        extra = connector_settings(12678)['kv_connector_extra_config']
+        self.assertTrue(extra['lmcache.mp.lazy_offload'])
+        self.assertEqual(extra['lmcache.mp.lazy_offload_policy'], 'EVICTION_AWARE')
+        self.assertEqual(extra['lmcache.mp.lazy_offload_max_deferral_seconds'], 0)
+        connector_type = type('LMCacheMPConnector', (), {'__module__': CONNECTOR_MODULE})
+        connector = connector_type()
+        connector._lazy_offload_manager = NS(_policy=type('EvictionAwarePolicy', (), {})())
+        connector.lazy_offload = True
+        verify_connector(connector)
+        connector.lazy_offload = False
+        with self.assertRaisesRegex(RuntimeError, 'did not take effect'):
+            verify_connector(connector)
+
+    def test_reference_import_rejects_v1_journals_for_mp_lazy(self):
+        shared = dict.fromkeys(reference_transfer.TRACE_SETTINGS, None)
+        reference = {'config': dict(shared, cli={}), 'references': {}}
+        target = {'config': dict(shared, cli={'lmcache_backend': 'mp-lazy'}), 'references': {}}
+        with patch.object(reference_transfer, 'reference_source', return_value=reference):
+            with self.assertRaisesRegex(ValueError, 'backend differs'):
+                reference_transfer.import_references(target, Path('v1_run'))
+
     def test_data_setup_uses_private_files_without_publishing_or_requiring_toolagent(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)/'repo'

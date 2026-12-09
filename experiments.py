@@ -3,6 +3,7 @@
 每个输出目录保存一份代码快照。恢复使用参考轨迹，正常性能另做在线测量。
 """
 import argparse
+from contextlib import nullcontext
 from decimal import Decimal
 import hashlib
 import importlib.metadata
@@ -20,6 +21,7 @@ import tempfile
 import time
 import traceback
 
+from deployment.lmcache_mp import cache_server, server_entrypoint
 from failure_recovery.engine import ReplayContext, valid_completion
 from failure_recovery.experiment import run_workers
 from failure_recovery.main import parse_args
@@ -41,7 +43,7 @@ METHODS = (('DejaVu', 'equal', 'source', 'request-fifo'),
 SOURCE_FILES = ('experiments.py', 'workload.py', 'metrics.py',
                 *(f'failure_recovery/{n}.py' for n in ('main', 'experiment', 'engine', 'cpu_kv', 'scheduling', 'report')),
                 'deployment/backup_network.py', 'deployment/group_append_local.py',
-                'deployment/remote_recovery_placement.py',
+                'deployment/remote_recovery_placement.py', 'deployment/lmcache_mp.py',
                 'scripts/reference_transfer.py',
                 'environment/vllm-required.json', 'data/manifest.json')
 
@@ -207,6 +209,7 @@ def preflight(cli, modes):
     import torch
     versions['torch_cuda'] = torch.version.cuda
     if 'on' in modes:
+        mp_lazy = getattr(cli, 'lmcache_backend', 'v1') == 'mp-lazy'
         versions['lmcache'] = importlib.metadata.version('lmcache')
         if versions['lmcache'] != '0.5.6':
             raise RuntimeError('The verified LMCache integration requires lmcache==0.5.6')
@@ -215,11 +218,17 @@ def preflight(cli, modes):
                 r.lower().startswith('cupy-cuda13x') for r in requirements):
             raise RuntimeError('This LMCache wheel targets CUDA13; use scripts/install_lmcache.sh '
                                'to build v0.5.6 for the existing CUDA12.9 Torch')
+        if mp_lazy and not os.access(server_entrypoint(), os.X_OK):
+            raise RuntimeError(f'Missing executable for LMCache MP: {server_entrypoint()}')
+        if mp_lazy:
+            versions['lmcache_backend'] = 'mp-lazy/eviction-aware/0s'
         if not cli.skip_gpu_check:
             # 在短命子进程检查CUDA扩展，避免协调进程长期持有一张卡的CUDA上下文。
-            subprocess.run([sys.executable, '-c',
-                'from lmcache.v1.gpu_connector.gpu_connectors import device_ops, lmcache_native; '
-                'assert callable(device_ops.multi_layer_kv_transfer)'], check=True,
+            probe = ('from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector'
+                     if mp_lazy else
+                     'from lmcache.v1.gpu_connector.gpu_connectors import device_ops, lmcache_native; '
+                     'assert callable(device_ops.multi_layer_kv_transfer)')
+            subprocess.run([sys.executable, '-c', probe], check=True,
                 env=dict(os.environ, CUDA_VISIBLE_DEVICES=str(cli.gpus[0])))
         else:
             versions['lmcache_extension_check'] = 'skipped (no GPU check requested)'
@@ -253,6 +262,8 @@ def write_reports(out, state):
     config = state['config']
     network = config.get('cli', {}).get('network_gbps')
     topology = f'共享出口 {network:g} Gbps 仿真' if network else '源端 CPU 备份'
+    if config.get('cli', {}).get('lmcache_backend') == 'mp-lazy':
+        topology += '，LMCache MP lazy offloading（EVICTION_AWARE，0 s）'
     head = (f"{config['dataset']} / {config['experiment']}，GPU {config['gpus']}，"
             f"源 {config['source_qps']} QPS，背景每卡 {config['background_qps']} QPS，{topology}。\n\n"
             f"状态：**{state['status']}**；恢复完成 {len(state['results'])}/{state['planned']}；"
@@ -391,8 +402,12 @@ def run_matrix(cli, args, requests, arrivals, modes):
             case.max_duration = ref['failure_s']
         capture = {}
         wait_for_gpus(cli.gpus, cli.no_wait)
-        result = run_workers(case, requests, arrivals, directory, context=context, capture=capture,
-                             stop_at_prefailure=stop, native_runner=native_inference if native else None)
+        server = (cache_server(log.parent, lm_bytes, cli.gpus[0])
+                  if lm_bytes and getattr(cli, 'lmcache_backend', 'v1') == 'mp-lazy' else nullcontext())
+        with server as mp_port:
+            case.lmcache_mp_port = mp_port
+            result = run_workers(case, requests, arrivals, directory, context=context, capture=capture,
+                                 stop_at_prefailure=stop, native_runner=native_inference if native else None)
         return result, capture
 
     publish()
@@ -514,6 +529,8 @@ def main(argv=None):
                         help='Shuffle eligible source requests before constant arrivals; background order stays fixed')
     parser.add_argument('--background-qps', type=float, default=.5)
     parser.add_argument('--lmcache', choices=('default', 'on', 'off', 'both'), default='default')
+    parser.add_argument('--lmcache-backend', choices=('v1', 'mp-lazy'), default='v1',
+                        help='LMCache on mode: in-process V1 or MP EVICTION_AWARE lazy offloading')
     parser.add_argument('--scenes', type=int, default=3)
     parser.add_argument('--scene', nargs='+', type=int, help='Run only the indicated scene IDs from the fixed matrix')
     parser.add_argument('--seed', type=int, default=20261022)
@@ -577,7 +594,11 @@ def main(argv=None):
                       'loogle':'data/loogle/loogle_tokens.jsonl'}
     cli.source_trace = (cli.source_trace or ROOT/default_traces[cli.dataset]).expanduser().resolve()
     cli.background_trace = cli.background_trace.expanduser().resolve()
-    selected = cli.lmcache if cli.lmcache != 'default' else ('off' if cli.experiment == 'smoke' else 'on')
+    selected = cli.lmcache
+    if selected == 'default':
+        selected = 'off' if cli.experiment == 'smoke' and cli.lmcache_backend == 'v1' else 'on'
+    if cli.lmcache_backend == 'mp-lazy' and selected == 'off':
+        parser.error('--lmcache-backend mp-lazy requires LMCache on')
     modes = ['off', 'on'] if selected == 'both' else [selected]
     os.environ.update(VLLM_BATCH_INVARIANT='1', TOKENIZERS_PARALLELISM='false')
     if os.getenv('PYTHONHASHSEED') != '0':
@@ -612,7 +633,7 @@ def main(argv=None):
         cli.scenes, cli.source_qps, cli.background_qps = 1, 2., 1.
         cli.warmup, cli.window, cli.failure_delay, cli.duration = 0., 1., [1., 1.], 4.
         cli.max_model_len, cli.batch_tokens, cli.max_num_seqs = 2048, 512, 8
-        cli.lmcache, modes = 'off', ['off']
+        cli.lmcache = selected
         cli.source_eos = False
     args = build_args(cli)
     with tempfile.TemporaryDirectory(prefix='failure_inputs_') as temporary:

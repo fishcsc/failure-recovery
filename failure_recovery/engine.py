@@ -374,21 +374,27 @@ def engine_session(args, worker, context, warmup_token):
     saved = (json.loads((Path(context.directory)/f'worker_{worker}.json').read_text())
              if context.mode == 'replay' else {})
     lmcache_bytes = getattr(args, 'lmcache_cpu_bytes', 0) if worker == 0 else 0
+    mp_port = getattr(args, 'lmcache_mp_port', None) if lmcache_bytes else None
     kv_transfer_config = None
     if lmcache_bytes:
         from vllm.config.kv_transfer import KVTransferConfig
 
         # 正常推理的 LMCache 与故障检查点独立，只有故障源分配 LMCache CPU 空间。
-        kv_transfer_config = KVTransferConfig(
-            kv_connector='LMCacheConnectorV1', kv_role='kv_both',
-            kv_connector_extra_config={
-                'lmcache.local_cpu': True,
-                'lmcache.max_local_cpu_size': lmcache_bytes / (1024**3),
-                'lmcache.chunk_size': 256,
-                'lmcache.save_unfull_chunk': False,
-                'lmcache.enable_async_loading': False,
-            },
-        )
+        if mp_port is not None:
+            from deployment.lmcache_mp import connector_settings
+
+            kv_transfer_config = KVTransferConfig(**connector_settings(mp_port))
+        else:
+            kv_transfer_config = KVTransferConfig(
+                kv_connector='LMCacheConnectorV1', kv_role='kv_both',
+                kv_connector_extra_config={
+                    'lmcache.local_cpu': True,
+                    'lmcache.max_local_cpu_size': lmcache_bytes / (1024**3),
+                    'lmcache.chunk_size': 256,
+                    'lmcache.save_unfull_chunk': False,
+                    'lmcache.enable_async_loading': False,
+                },
+            )
     engine = LLMEngine.from_engine_args(EngineArgs(
         model=args.model, dtype=args.dtype, tensor_parallel_size=1,
         max_model_len=args.max_model_len, max_num_seqs=args.max_num_seqs,
@@ -400,7 +406,11 @@ def engine_session(args, worker, context, warmup_token):
                                             else saved.get('kv_blocks')),
         kv_transfer_config=kv_transfer_config), enable_multiprocessing=False)
     try:
-        if lmcache_bytes:
+        if mp_port is not None:
+            from deployment.lmcache_mp import verify_connector
+
+            verify_connector(engine.engine_core.engine_core.scheduler.connector)
+        elif lmcache_bytes:
             from lmcache.v1.gpu_connector.gpu_connectors import device_ops, lmcache_native
 
             original_transfer = device_ops.multi_layer_kv_transfer
