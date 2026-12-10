@@ -1,10 +1,10 @@
 {
-  "version": "corekv-paper-20261210-mp-lazy",
+  "version": "corekv-paper-20261210-normal-capacity",
   "branches": [
     "main",
     "current"
   ],
-  "prior_repository_commit": "231dfb953c5816d7f0380176cba7d3fb82e8710e",
+  "prior_repository_commit": "20c87165ce5d25cd84a32d8085b1d042af60928f",
   "entrypoint": "scripts/run.sh",
   "handoff": "AGENT_HANDOFF.md",
   "files": {
@@ -28,6 +28,126 @@
       "bytes": 391,
       "sha256": "0d88693f826112b4db424499eb6a8b18bc72c61609054cd34625ba5311b2f423"
     },
+    "conversation/README.md": {
+      "bytes": 1069,
+      "sha256": "6a1aadade8cdac57b14bcad24455a22e1a2d53a09669131b54ed149602fe5dcb"
+    },
+    "conversation/data/README.md": {
+      "bytes": 1430,
+      "sha256": "32d7ab6c5fc9a6645659a1f97d38f22486e48ab12a75078896097f1a86a5c6c4"
+    },
+    "conversation/data/amax407-local-validation/README.md": {
+      "bytes": 1082,
+      "sha256": "d621139c569fbb648e63757161ead16dc1e92d6ad0afa87d1f5a8957600fb89a"
+    },
+    "conversation/data/amax407-local-validation/SHA256SUMS": {
+      "bytes": 324,
+      "sha256": "cc51a3da20b234129cd657dca894c18f5c61b9a732cad0ea4aada1c6e648dd72"
+    },
+    "conversation/data/amax407-local-validation/baseline.csv": {
+      "bytes": 696,
+      "sha256": "3afa46b63fdb9e3dbaae5c6dfb175ff498bf436a5a15cc47eb917b57651e9363"
+    },
+    "conversation/data/amax407-local-validation/loogle.tar.xz": {
+      "bytes": 2302428,
+      "sha256": "f24a051c1d2ad71acdcf2fba3dac9ed1a1f491639a8df7b4502c7da69fe8ecaf"
+    },
+    "conversation/data/amax407-local-validation/runtime-407.json": {
+      "bytes": 19765,
+      "sha256": "e5a42ebccbe8161c3d2771ad791181523cae66d5c3f8fc438ae14d1357222e1f"
+    },
+    "conversation/data/amax407-local-validation/runtime-parity.md": {
+      "bytes": 3926,
+      "sha256": "c5fe261266d08bba3df2993cfa781912853d0441b3e3cd0bf058eab0b10e3226"
+    },
+    "conversation/data/amax407-local-validation/squality.tar.xz": {
+      "bytes": 2339960,
+      "sha256": "c31763d9dc5b4554743c32acb986151cbe35dd433c4c1a83011346e12cc699e5"
+    },
+    "conversation/data/amax407-local-validation/toolagent.tar.xz": {
+      "bytes": 2337060,
+      "sha256": "9d87db3b95190d38943e5c87968108df680876d6984bfaada1f3881ad1aa0f70"
+    },
+    "conversation/data/loogle-exp2-scene3/SHA256SUMS": {
+      "bytes": 92,
+      "sha256": "a1f189619b252a9934f155aa8b874200877ec858f09ab2a63031ede139078004"
+    },
+    "conversation/data/loogle-exp2-scene3/part-000.b64": {
+      "bytes": 184800,
+      "sha256": "7fd74a0ef5107405c06f59ca9c73d2e4b01f345d69fdc5c627483a686b34bf62"
+    },
+    "conversation/data/loogle-exp2-scene3/part-001.b64": {
+      "bytes": 184800,
+      "sha256": "d8037778cae0dcdb7ac4bf4379573599915930c6db96cd6e861ddeff02162658"
+    },
+    "conversation/data/loogle-exp2-scene3/part-002.b64": {
+      "bytes": 184800,
+      "sha256": "622d02bfb195989af8a4b8376415b370c2280e55f59633bdf39f3146f798b3e7"
+    },
+    "conversation/data/loogle-exp2-scene3/part-003.b64": {
+      "bytes": 184800,
+      "sha256": "301a2f3a424eb0c2d79da8282afe3f8997024e47486b10ac6f901294f41fe6f2"
+    },
+    "conversation/data/loogle-exp2-scene3/part-004.b64": {
+      "bytes": 184800,
+      "sha256": "3644079e5ce1d642b8b09486a40f8d1445737ce4a31fe006265a1fe9a7188d1d"
+    },
+    "conversation/data/loogle-exp2-scene3/part-005.b64": {
+      "bytes": 184800,
+      "sha256": "33bd6b603924b5ee5a9c986584b87d1d33ef1f4e51db76932a1670e8b8a4369f"
+    },
+    "conversation/data/loogle-exp2-scene3/part-006.b64": {
+      "bytes": 184800,
+      "sha256": "f65b5f3b123f0f63176a0219f500d1f347b53c3b6fc2fe0c59d45257a117ab88"
+    },
+    "conversation/data/loogle-exp2-scene3/part-007.b64": {
+      "bytes": 184800,
+      "sha256": "d50c780609b11ad127865a6c3a276d35055fb498c640f823d0961c0787301a37"
+    },
+    "conversation/data/loogle-exp2-scene3/part-008.b64": {
+      "bytes": 184800,
+      "sha256": "9342b07fc8d0075ccc8090bf0e0395064c5ef772baf853cb93abd207c58d449b"
+    },
+    "conversation/data/loogle-exp2-scene3/part-009.b64": {
+      "bytes": 184800,
+      "sha256": "bf6c2fca609e436f03c5fdaf814b53463d1379a54866b888028ff25469151dca"
+    },
+    "conversation/data/loogle-exp2-scene3/part-010.b64": {
+      "bytes": 184800,
+      "sha256": "8f272366dfadc50fa5d32555d4c17375983167bd521d66c049d3fb3253ec4d4a"
+    },
+    "conversation/data/loogle-exp2-scene3/part-011.b64": {
+      "bytes": 184800,
+      "sha256": "5e8bf6d8381c933d12732d30532ba924532ce1b401d1e5d7729642a9bdafb7b6"
+    },
+    "conversation/data/loogle-exp2-scene3/part-012.b64": {
+      "bytes": 184800,
+      "sha256": "f9e273a840c27445d775fe89ee635a77d4debb9e222b6692c5059e5a32bd6f52"
+    },
+    "conversation/data/loogle-exp2-scene3/part-013.b64": {
+      "bytes": 184800,
+      "sha256": "8f3721e8a1170e657770c3839bcdc318b2ffb6d10f04c6ee38f4505b704e4d76"
+    },
+    "conversation/data/loogle-exp2-scene3/part-014.b64": {
+      "bytes": 12928,
+      "sha256": "61014ef261c931ed71cca228c49654495d3faf0a15a890d72967d85dc32f8e2e"
+    },
+    "conversation/messages/2026-12-09-amax407-to-amax406-loogle-scene3.md": {
+      "bytes": 1603,
+      "sha256": "f149fda25e33eb92eb577cf29758b4949f049e6e67766a76c6323c5ea5b8627c"
+    },
+    "conversation/messages/2026-12-09-amax407-to-amax406-validation-first.md": {
+      "bytes": 5532,
+      "sha256": "ba46cfd8b3dde0179b962e3ec5771477fc9f8c1dcb1a639933cb40372503b266"
+    },
+    "conversation/messages/2026-12-10-amax407-to-amax406-mp-lazy-one-scene.md": {
+      "bytes": 3241,
+      "sha256": "b22699a9df1c47196610512981b4581b59a411f0a7c85f8775451f2694eec9a2"
+    },
+    "conversation/messages/2026-12-10-amax407-to-amax406-normal-capacity.md": {
+      "bytes": 5828,
+      "sha256": "4bad051ef74fc8bf971fda00a5a8ee2036e905096d23f31fc98f6a8364cf7de9"
+    },
     "data/manifest.json": {
       "bytes": 757,
       "sha256": "f8d2d15c76760fc5b79c8e402d4976ed56978dafe07ff9e9e8cadb160be43a2b"
@@ -44,9 +164,17 @@
       "bytes": 3336,
       "sha256": "6fb70845cc679dca436fdd802ae9d003cadb18fb61ab985a584338833344b0cb"
     },
+    "deployment/normal_capacity_support.py": {
+      "bytes": 4096,
+      "sha256": "7ec6e3a8f1bacd4e9098e4d98e85dd29ee481789f545869618866147d1d0ff81"
+    },
     "deployment/remote_recovery_placement.py": {
       "bytes": 6143,
       "sha256": "7e01826eea68f73c51f0eb3d4737f50a4e6a56c2a899c4d2f8e32202a0e7cc24"
+    },
+    "deployment/run_normal_lazy_capacity.py": {
+      "bytes": 27318,
+      "sha256": "00fd2fb22cb9688bb005d655fadb12b8b7dcd4dfc9708d46f4f38163f3cbdf30"
     },
     "docs/MIGRATION.md": {
       "bytes": 11352,
@@ -100,6 +228,10 @@
       "bytes": 23730,
       "sha256": "f0b0a1b69b569a0687dd03fa7dfcb7b81004052dacf1ce1219e0394ff402d668"
     },
+    "scripts/check_matched_runtime.py": {
+      "bytes": 5472,
+      "sha256": "5026ccf6306f5468fa4913aa1b1c41b812114fb9d2dfca3e48aa2cc74b744c5b"
+    },
     "scripts/install_lmcache.sh": {
       "bytes": 3161,
       "sha256": "5f2feb2660d5272d5661f204b28f738901d5708c3fb9a890c4a1602081d6637e"
@@ -107,6 +239,10 @@
     "scripts/prepare_data.py": {
       "bytes": 2894,
       "sha256": "2e1a470224576628c28c424f8e0bf5469c6133ee07dc16f9c33d21b150a28b0d"
+    },
+    "scripts/rebuild_loogle_trace.py": {
+      "bytes": 3986,
+      "sha256": "7ee994a37c98ef6426385ee1debb8b2dd2c96ae5dbff0ab33b86dc9476ed5c09"
     },
     "scripts/reference_transfer.py": {
       "bytes": 5864,
@@ -128,6 +264,10 @@
       "bytes": 6017,
       "sha256": "9c205efc5dc7f49b02350ba839532f45ef191d72df7b0a3e5828ca352af1f4d9"
     },
+    "tests/test_normal_capacity.py": {
+      "bytes": 6814,
+      "sha256": "761d98fe2b7ed4ca556a12fa6589f88b960a0a38ba5e2e9de03dfa925e518680"
+    },
     "tests/test_portable_experiments.py": {
       "bytes": 18239,
       "sha256": "bca32182765523d5c96f63697ec15f872dfdb128cd94bd01c5e03a30bb55b526"
@@ -140,5 +280,6 @@
       "bytes": 17277,
       "sha256": "b965be46f53d791798a887783500b1ef3cc359aab97a1a02ecbad2daaf1261f8"
     }
-  }
+  },
+  "normal_capacity_entrypoint": "deployment/run_normal_lazy_capacity.py"
 }
