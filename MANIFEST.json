@@ -1,10 +1,10 @@
 {
-  "version": "corekv-paper-20261210-two-normal-loads",
+  "version": "corekv-paper-20261210-normal-long-windows",
   "branches": [
     "main",
     "current"
   ],
-  "prior_repository_commit": "414e339ecec48c509f2eb3436a97a5efae776888",
+  "prior_repository_commit": "bef3000e4e6a08e254c68f9f223fb9b5b0befd89",
   "entrypoint": "scripts/run.sh",
   "handoff": "AGENT_HANDOFF.md",
   "files": {
@@ -29,8 +29,8 @@
       "sha256": "0d88693f826112b4db424499eb6a8b18bc72c61609054cd34625ba5311b2f423"
     },
     "conversation/README.md": {
-      "bytes": 1042,
-      "sha256": "7888b50e33fbcc8e0345975789890a056c3ab4f98eb0b4b9b59d2222bb03512e"
+      "bytes": 1158,
+      "sha256": "fb0e132ad6b9c41b11710bca3e8b40b5e4133aa86537574a4ce392f1f90f01c2"
     },
     "conversation/data/README.md": {
       "bytes": 1430,
@@ -145,8 +145,8 @@
       "sha256": "b22699a9df1c47196610512981b4581b59a411f0a7c85f8775451f2694eec9a2"
     },
     "conversation/messages/2026-12-10-amax407-to-amax406-normal-capacity.md": {
-      "bytes": 7048,
-      "sha256": "d0beb21a87030cf37109f7a44b3aa18b3dbf1a0597ea16d95b42d01cca174c25"
+      "bytes": 8253,
+      "sha256": "d5f32dc1e914f8cb75beee5e92a55bc7d411996b0598bcac1a9e8cf55cccb24d"
     },
     "data/manifest.json": {
       "bytes": 757,
@@ -173,8 +173,8 @@
       "sha256": "7e01826eea68f73c51f0eb3d4737f50a4e6a56c2a899c4d2f8e32202a0e7cc24"
     },
     "deployment/run_normal_lazy_capacity.py": {
-      "bytes": 31712,
-      "sha256": "2e1c6e1927929af3271246a6beacff53408dc0592889563636e4874d300f79cb"
+      "bytes": 32575,
+      "sha256": "7444e3a4def7e0e77275947148c1390ed0fe126f0d718a8c4a30ef96814630a8"
     },
     "docs/MIGRATION.md": {
       "bytes": 11352,
@@ -265,8 +265,8 @@
       "sha256": "9c205efc5dc7f49b02350ba839532f45ef191d72df7b0a3e5828ca352af1f4d9"
     },
     "tests/test_normal_capacity.py": {
-      "bytes": 7457,
-      "sha256": "c437429f5834652702509ea71e678f68657db40e0d2d186da991a1306b0e2593"
+      "bytes": 7866,
+      "sha256": "5b58a6011ba87315dc5dd3a18e585836e594f5975dca78c55c4d49f46903b075"
     },
     "tests/test_portable_experiments.py": {
       "bytes": 18239,
@@ -277,8 +277,8 @@
       "sha256": "5b22c87f8198c145c47c9c67fbca417183b69540e66d74f1364dec893869c875"
     },
     "workload.py": {
-      "bytes": 17277,
-      "sha256": "b965be46f53d791798a887783500b1ef3cc359aab97a1a02ecbad2daaf1261f8"
+      "bytes": 17475,
+      "sha256": "d99f6a0c5c653b823d15d738b7d6bf324e2437f6fb4f3c2ca80b1ae652ff184d"
     }
   },
   "normal_capacity_entrypoint": "deployment/run_normal_lazy_capacity.py"

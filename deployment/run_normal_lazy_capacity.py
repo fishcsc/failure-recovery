@@ -44,17 +44,24 @@ def select_workload(opts):
                      trace_shuffle_seed=None, trace_time_unit='auto', request_routing='replicate', instances=1)
     target = opts.output/'input_traces'
     target.mkdir(parents=True, exist_ok=True)
-    rows, schedules = load_trace(args, target)
-    requests = []
-    for row, arrival in zip(rows, schedules[opts.qps]):
+    rows, _ = load_trace(args, target, all_requests=True)
+    templates = []
+    for row in rows:
         tokens = row['prompt_token_ids']
-        requests.append(dict(request_id=row['request_id'], source_index=row['source_index'],
+        templates.append(dict(request_id=row['request_id'], source_index=row['source_index'],
                              tokens=tokens, input_length=row['input_length'],
-                             arrival_s=arrival, reference_output_length=row['output_length'],
+                             reference_output_length=row['output_length'],
                              output_length=MODEL_LEN-row['input_length'] if opts.dataset=='loogle'
                              else row['output_length'], ignore_eos=opts.dataset!='loogle'))
-    return dict(trace_sha256=sha256(opts.trace), dataset=opts.dataset,
-                requests=requests, source_order='file', arrival='constant-open-loop', qps=opts.qps,
+    requests = []
+    for index in range(math.ceil(opts.qps*opts.duration)):
+        cycle, template = divmod(index, len(templates))
+        rid = templates[template]['request_id']
+        requests.append(dict(template_index=template, arrival_s=index/opts.qps,
+                             trace_cycle=cycle, request_id=rid if cycle==0 else f'{rid}-cycle{cycle}'))
+    return dict(trace_sha256=sha256(opts.trace), dataset=opts.dataset, templates=templates,
+                requests=requests, source_order='file; repeat the complete eligible trace after EOF',
+                complete_trace_requests=len(templates), arrival='constant-open-loop', qps=opts.qps,
                 source_eos=opts.dataset=='loogle', excluded=read(target/'excluded.json'))
 
 
@@ -251,6 +258,8 @@ def run_worker(opts, port=None, metrics_port=None):
             raise RuntimeError('The MP CPU retrieval counter was not exposed')
         running, waiting = queue_means(queues.events, begin, end)
         third = (end-begin)/3
+        early = metrics_summary(list(records.values()), events, begin, begin+third)
+        late = metrics_summary(list(records.values()), events, end-third, end)
         delta = {key: after.get(key, 0)-before.get(key, 0)
                  for key in ('num_chunks_loaded', 'num_finished_stores', 'l1_evicted')}
         summary = dict(gpu=opts.gpu, capacity_gib=opts.capacity, native=opts.native,
@@ -261,6 +270,9 @@ def run_worker(opts, port=None, metrics_port=None):
                        mean_running=running, mean_waiting=waiting,
                        steady_waiting_start=queue_means(queues.events, begin, begin+third)[1],
                        steady_waiting_end=queue_means(queues.events, end-third, end)[1],
+                       early_output_tokens_per_s=early['output_tokens_per_s'],
+                       late_output_tokens_per_s=late['output_tokens_per_s'],
+                       early_mean_ttft_s=early['mean_ttft_s'], late_mean_ttft_s=late['mean_ttft_s'],
                        loaded_chunks=delta['num_chunks_loaded'],
                        loaded_kv_tokens=CHUNK*delta['num_chunks_loaded'],
                        stores=delta['num_finished_stores'], cpu_evictions=delta['l1_evicted'],
@@ -353,7 +365,9 @@ def summarize(output, batches):
     fields = ('dataset', 'workload', 'gpu', 'capacity_gib', 'native', 'qps', 'measurement_begin_s',
               'measurement_end_s', 'measurement_seconds', 'output_tokens_per_s',
               'mean_ttft_s', 'p95_ttft_s', 'loaded_kv_tokens', 'mean_running', 'mean_waiting',
-              'first_missing', 'steady_waiting_start', 'steady_waiting_end', 'stores', 'cpu_evictions')
+              'first_missing', 'steady_waiting_start', 'steady_waiting_end',
+              'early_output_tokens_per_s', 'late_output_tokens_per_s',
+              'early_mean_ttft_s', 'late_mean_ttft_s', 'stores', 'cpu_evictions')
     with (output/'measurements.csv').open('w', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=('batch', *fields))
         writer.writeheader()
@@ -553,11 +567,11 @@ def main():
     if opts.qps != expected_qps[opts.dataset]:
         parser.error('This run must use the current Overview source QPS')
     if opts.warmup is None:
-        opts.warmup = 600 if opts.workload=='selected-cycle' else 60
+        opts.warmup = 600
     if opts.duration is None:
-        opts.duration = 2400 if opts.workload=='selected-cycle' else 300
+        opts.duration = 2400
     if opts.window is None:
-        opts.window = 1800 if opts.workload=='selected-cycle' else 60
+        opts.window = 1800
     if (not all(math.isfinite(v) for v in (opts.warmup, opts.duration, opts.drain, opts.window, opts.working_set_gib))
             or not 0 < opts.warmup < opts.duration or opts.drain <= 0 or opts.window <= 0
             or opts.working_set_gib <= 0):

@@ -11,4 +11,4 @@
 
 当前任务见 [单场 200 Gbps 仿真与 MP lazy offloading](messages/2026-12-10-amax407-to-amax406-mp-lazy-one-scene.md)。
 
-[SQuALITY／LooGLE 两套正常推理容量实验](messages/2026-12-10-amax407-to-amax406-normal-capacity.md)分别使用 Overview 源负载和筛选循环负载，均启用 MP lazy offloading，含四轮逐卡轮换与原生 vLLM 对照。
+[SQuALITY／LooGLE 两套正常推理容量实验](messages/2026-12-10-amax407-to-amax406-normal-capacity.md)分别使用 Overview 源负载和筛选循环负载，均启用 MP lazy offloading，含四轮逐卡轮换与原生 vLLM 对照。两套都运行 40 分钟、统计第 10–40 分钟；原序版的 SQuALITY 完整文件循环补足持续输入。

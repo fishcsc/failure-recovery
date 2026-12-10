@@ -6,19 +6,19 @@
 
 | 设置 | `overview-source` | `selected-cycle` |
 | --- | --- | --- |
-| 请求选择 | 复用 Overview 的 `workload.load_trace` 和过滤规则，按文件原序取 300 秒请求 | 按文档首次出现顺序选真实前缀组，每组前三条问题，公共前缀工作集目标约 40 GiB |
-| 请求访问 | 每条按原序发送一次 | 每轮依次访问各组，每组发送一个问题，下轮轮换该组问题，三个问题循环 |
-| 到达时长 | 300 秒 | 2,400 秒 |
-| 预热／主统计窗口 | 60 秒预热，统计 240–300 秒 | 600 秒预热，统计 600–2,400 秒 |
+| 请求选择 | 复用 Overview 的 `workload.load_trace` 和过滤规则，保留全部有效请求的文件原序，整份读完后按相同顺序重发 | 按文档首次出现顺序选真实前缀组，每组前三条问题，公共前缀工作集目标约 40 GiB |
+| 请求访问 | 整份原序流循环，循环内原始行号和顺序保持一致 | 每轮依次访问各组，每组发送一个问题，下轮轮换该组问题，三个问题循环 |
+| 到达时长 | 2,400 秒 | 2,400 秒 |
+| 预热／主统计窗口 | 600 秒预热，统计 600–2,400 秒 | 600 秒预热，统计 600–2,400 秒 |
 | QPS | SQuALITY 1.5，LooGLE 1.0 | SQuALITY 1.5，LooGLE 1.0 |
 | 输出 | SQuALITY 轨迹原输出长度；LooGLE 自由生成至 EOS 或上下文上限 | 相同 |
 
 预计输入如下，实际选择保存在每套 `workload.json`。
 
-- Overview 源负载版，SQuALITY 前 **450 条**，LooGLE 前 **300 条**。行号和到达时间来自原文件。
+- Overview 原序长测版，SQuALITY 全部 **635 条有效原请求**依次发送，结束后从第一条重新开始，共 **3,600 次**提交；原文件完整走 5 遍，再发送第六遍的前 425 条。每次重复有独立请求 ID，记录 `trace_cycle` 和原始行号。LooGLE 全部 **2,774 条**按原序，40 分钟只用到前 **2,400 条**，本轮会保持单次遍历。
 - 筛选循环版，SQuALITY **42 组／126 个问题模板、39.656 GiB 公共前缀工作集**，LooGLE **15 组／45 个问题模板、39.234 GiB 工作集**。40 分钟分别计划发送 **3,600／2,400 次请求**。每次请求有独立 ID，真实 prompt token 和输出规则来自对应模板。
 
-SQuALITY 原文件共 635 条，单次原序发送无法支撑 40 分钟。筛选循环版的重复访问用于观察 GPU 驱逐后再次从 CPU 回读。旧 ToolAgent 容量表采用 38 组、每组 3 条的循环负载。两套新测试都固定上表 QPS，不按容量改变负载。
+为满足用户要求的较长稳定性观察，本次把原序版从 300 秒扩展为 40 分钟，SQuALITY 全文件循环补足持续输入。QPS、原始输入、循环内顺序和输出语义沿用 Overview。相对于原先 300 秒正常阶段，这次明确增加了运行时长及 SQuALITY 跨轮重复访问，结果须标为“Overview 原序负载的长测扩展”。筛选版则每次重复访问约 40 GiB 的小工作集。旧 ToolAgent 容量表采用 38 组、每组 3 条的循环负载。两套新测试都固定上表 QPS，不按容量改变负载。
 
 ## 共用运行条件
 
@@ -32,7 +32,7 @@ LMCache 使用 **MP lazy offloading**、`EVICTION_AWARE`、`max_deferral_seconds
 
 ## 准备
 
-更新 `current`，使用目标机已有的模型、环境和校验匹配数据。LooGLE 缺精确文件时按 [重建步骤](../data/amax407-local-validation/runtime-parity.md#补齐-loogle-的精确输入) 生成。命令新增 `--workload`，结果使用新路径 `runs/amax406_capacity_two_loads/`，以保留此前测量。
+更新 `current`，使用目标机已有的模型、环境和校验匹配数据。LooGLE 缺精确文件时按 [重建步骤](../data/amax407-local-validation/runtime-parity.md#补齐-loogle-的精确输入) 生成。命令新增 `--workload`，结果使用新路径 `runs/amax406_capacity_two_loads_long/`，以保留此前测量。
 
 ```bash
 git pull --ff-only
@@ -52,7 +52,7 @@ for profile in overview-source selected-cycle; do
   for dataset in squality loogle; do
     "$BENCH_PYTHON" deployment/run_normal_lazy_capacity.py run \
       --dataset "$dataset" --workload "$profile" --model "$MODEL" --gpus 4 5 6 7 \
-      --prepare-only --output "runs/amax406_capacity_two_loads/$profile/$dataset"
+      --prepare-only --output "runs/amax406_capacity_two_loads_long/$profile/$dataset"
   done
 done
 ```
@@ -67,7 +67,7 @@ for profile in overview-source selected-cycle; do
   for dataset in squality loogle; do
     "$BENCH_PYTHON" deployment/run_normal_lazy_capacity.py run \
       --dataset "$dataset" --workload "$profile" --model "$MODEL" --gpus 4 5 6 7 \
-      --no-plot --output "runs/amax406_capacity_two_loads/$profile/$dataset"
+      --no-plot --output "runs/amax406_capacity_two_loads_long/$profile/$dataset"
   done
 done
 ```
@@ -82,7 +82,7 @@ QPS 从数据集自动取表中值。入口按负载类型自动取时长、预�
 for profile in overview-source selected-cycle; do
   for dataset in squality loogle; do
     "$BENCH_PYTHON" deployment/run_normal_lazy_capacity.py plot \
-      --output "runs/amax406_capacity_two_loads/$profile/$dataset"
+      --output "runs/amax406_capacity_two_loads_long/$profile/$dataset"
   done
 done
 ```
@@ -96,4 +96,6 @@ done
 
 CPU 回读量为统计窗口两端的 `num_chunks_loaded` 差值乘 256，重复读取同一块累计计数。吞吐、TTFT 到达集合、队列平均与 CPU 回读使用同一实测边界。采样发生在 step 间，因此端点可能略晚于计划秒数，CSV 中准确记录。
 
-回报时提交**两个负载表**，每表同时列 SQuALITY 和 LooGLE 的原生及四档容量。注明负载、固定 QPS、窗口、四轮平均吞吐、相对原生增益、CPU 回读 tokens、TTFT、running／waiting 和完成数。将曲线及结果文件放进 `conversation/`，完整原始日志保存在实验输出目录。请求到达时间总计约 7 小时 30 分钟，另加加载、内核预热和排空。
+稳定性核查需看逐轮全程曲线，以及统计窗口前 10 分钟和末 10 分钟的吞吐、平均 TTFT、时间加权 waiting。CSV 的 `early_*`／`late_*` 字段和 `steady_waiting_start/end` 保存这些值。若 waiting 持续增加、TTFT 或吞吐仍有明显趋势，在回执中标为持续排队或未稳态，并保留相应曲线。容量较小导致排队也是实验现象。各策略使用同一固定窗口，回传准确计时边界和未出首 token 数。
+
+回报时提交**两个负载表**，每表同时列 SQuALITY 和 LooGLE 的原生及四档容量。注明负载、固定 QPS、窗口、四轮平均吞吐、相对原生增益、CPU 回读 tokens、TTFT、running／waiting 和完成数。将曲线及结果文件放进 `conversation/`，完整原始日志保存在实验输出目录。四套各含一次四卡原生与四轮容量测试，请求到达时间总计约 13 小时 20 分钟，另加加载、内核预热和排空。

@@ -75,11 +75,12 @@ def qa_request(row, tokenizer, source_index):
         timestamp=source_index, hash_ids=[], prompt_format='qa_context_first_no_thinking')
 
 
-def load_trace(args, output):
+def load_trace(args, output, *, all_requests=False):
     """读取 args.trace，过滤超长/无效输入，返回 requests 与 QPS → 到达秒数表。
 
     source_index 始终是原始零基行号；constant 用 i/QPS，trace 按原间隔缩放。
     output 接收输入清单；故障入口会用临时目录接收它，不增加公开结果文件。
+    all_requests 供长测读取全部符合条件的原序请求，默认按 duration 截取。
     """
     configure_inputs(args)
     tokenizer = None
@@ -149,14 +150,14 @@ def load_trace(args, output):
     schedules = {}
     for qps in args.qps:
         if args.arrival == 'constant':
-            required = math.ceil(qps*args.duration)
+            required = len(rows) if all_requests else math.ceil(qps*args.duration)
             if required > len(rows):
                 raise ValueError(f'Trace has {len(rows)} eligible requests, need {required} for QPS={qps:g}')
-            arrivals = [i/qps for i in range(required) if i/qps < args.duration]
+            arrivals = [i/qps for i in range(required) if all_requests or i/qps < args.duration]
         else:
             # 保留原 trace 的突发间隔形状，仅按目标平均 QPS 缩放时间。
             scale = base_rate/qps
-            n = bisect.bisect_left(rel_times, args.duration/scale)
+            n = len(rows) if all_requests else bisect.bisect_left(rel_times, args.duration/scale)
             arrivals = [x*scale for x in rel_times[:n]]
         schedules[qps] = arrivals
 

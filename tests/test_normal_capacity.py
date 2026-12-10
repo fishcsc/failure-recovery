@@ -28,20 +28,25 @@ class NormalCapacityTests(unittest.TestCase):
                       gpus=[4,5,6,7], output=root/'run', workload='overview-source', working_set_gib=40)
             result = capacity.select_workload(args)
             self.assertEqual(len(result['requests']), len(rows))
-            for index, row in enumerate(result['requests']):
+            for index, scheduled in enumerate(result['requests']):
+                row = result['templates'][scheduled['template_index']]
                 self.assertEqual(row['source_index'], index)
-                self.assertEqual(row['arrival_s'], index)
+                self.assertEqual(scheduled['arrival_s'], index)
                 self.assertEqual(row['tokens'], rows[index]['prompt_token_ids'])
                 self.assertEqual(row['output_length'], 40960-528)
                 self.assertEqual(row['reference_output_length'], 9)
                 self.assertFalse(row['ignore_eos'])
             args.dataset = 'squality'
             squ = capacity.select_workload(args)
-            self.assertEqual(squ['requests'][0]['output_length'], 9)
-            self.assertTrue(squ['requests'][0]['ignore_eos'])
+            self.assertEqual(squ['templates'][0]['output_length'], 9)
+            self.assertTrue(squ['templates'][0]['ignore_eos'])
             args.duration = 20
-            with self.assertRaisesRegex(ValueError, 'eligible requests'):
-                capacity.select_workload(args)
+            full = capacity.select_workload(args)
+            self.assertEqual([full['templates'][r['template_index']]['source_index']
+                              for r in full['requests']], list(range(15))+list(range(5)))
+            self.assertEqual(full['requests'][15]['trace_cycle'], 1)
+            self.assertEqual(full['requests'][15]['arrival_s'], 15)
+            self.assertEqual(len({r['request_id'] for r in full['requests']}), 20)
             args.workload = 'selected-cycle'
             cycle = capacity.select_workload(args)
             self.assertEqual(len(cycle['requests']), 20)
