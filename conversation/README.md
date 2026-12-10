@@ -11,4 +11,4 @@
 
 当前任务见 [单场 200 Gbps 仿真与 MP lazy offloading](messages/2026-12-10-amax407-to-amax406-mp-lazy-one-scene.md)。
 
-[新增 SQuALITY／LooGLE 按 Overview 源负载做正常推理 CPU 容量对照](messages/2026-12-10-amax407-to-amax406-normal-capacity.md)，使用原始行序、固定 QPS、300 秒到达时长，包含 MP lazy offloading 四轮容量测试及原生 vLLM 对照。
+[SQuALITY／LooGLE 两套正常推理容量实验](messages/2026-12-10-amax407-to-amax406-normal-capacity.md)分别使用 Overview 源负载和筛选循环负载，均启用 MP lazy offloading，含四轮逐卡轮换与原生 vLLM 对照。

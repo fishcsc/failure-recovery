@@ -37,6 +37,8 @@ def read(path):
 
 def select_workload(opts):
     """Use the Overview source input loader, file order and constant arrivals."""
+    if opts.workload == 'selected-cycle':
+        return select_cycle(opts)
     args = Namespace(model=opts.model, trace=opts.trace, max_model_len=MODEL_LEN,
                      qps=[opts.qps], duration=opts.duration, trace_order='file', arrival='constant',
                      trace_shuffle_seed=None, trace_time_unit='auto', request_routing='replicate', instances=1)
@@ -54,6 +56,66 @@ def select_workload(opts):
     return dict(trace_sha256=sha256(opts.trace), dataset=opts.dataset,
                 requests=requests, source_order='file', arrival='constant-open-loop', qps=opts.qps,
                 source_eos=opts.dataset=='loogle', excluded=read(target/'excluded.json'))
+
+
+def select_cycle(opts):
+    """Select original document groups and rotate three questions on repeated visits."""
+    documents = defaultdict(list)
+    excluded = Counter()
+    with opts.trace.open() as stream:
+        for index, line in enumerate(stream):
+            row = json.loads(line)
+            tokens = row.get('prompt_token_ids')
+            if not tokens or len(tokens) != row['input_length']:
+                raise ValueError(f'Expected prepared tokens on line {index+1}')
+            if row['input_length']+row['output_length'] > MODEL_LEN:
+                excluded['context_limit'] += 1
+                continue
+            documents[row.get('subset'), row['doc_id']].append(dict(
+                request_id=f'TA{index:05d}', source_index=index, tokens=tokens,
+                input_length=row['input_length'], reference_output_length=row['output_length'],
+                output_length=MODEL_LEN-row['input_length'] if opts.dataset=='loogle'
+                else row['output_length'], ignore_eos=opts.dataset!='loogle'))
+    model = read(opts.model/'config.json')
+    model = model.get('text_config') or model
+    block_bytes = 16*2*2*model['num_hidden_layers']*model['num_key_value_heads']*model.get(
+        'head_dim', model['hidden_size']//model['num_attention_heads'])
+    groups, prefixes, identities = [], [], []
+    for key, rows in documents.items():
+        if len(rows) < 3:
+            excluded['fewer_than_three_questions'] += 1
+            continue
+        group = rows[:3]
+        shared = min(len(row['tokens']) for row in group)
+        for row in group[1:]:
+            shared = next((i for i, (a,b) in enumerate(zip(group[0]['tokens'][:shared],
+                                                          row['tokens'][:shared])) if a!=b), shared)
+        shared = shared//CHUNK*CHUNK
+        if not shared:
+            excluded['no_shared_chunk'] += 1
+            continue
+        current_bytes = sum(prefixes)//16*block_bytes
+        next_bytes = shared//16*block_bytes
+        target_bytes = opts.working_set_gib*1024**3
+        if len(groups)>=4 and abs(current_bytes-target_bytes)<abs(current_bytes+next_bytes-target_bytes):
+            break
+        groups.append(group)
+        prefixes.append(shared)
+        identities.append(list(key))
+    if len(groups)<4:
+        raise ValueError('Need four document groups with at least three questions and a shared chunk')
+    templates = [row for group in groups for row in group]
+    requests = []
+    for index in range(math.ceil(opts.qps*opts.duration)):
+        cycle, group = divmod(index, len(groups))
+        template = group*3+cycle%3
+        requests.append(dict(template_index=template, arrival_s=index/opts.qps,
+                             request_id=f'{templates[template]["request_id"]}-{index}'))
+    return dict(dataset=opts.dataset, trace_sha256=sha256(opts.trace), templates=templates,
+                requests=requests, source_order='document round-robin, rotating three questions',
+                arrival='constant-open-loop', qps=opts.qps, source_eos=opts.dataset=='loogle',
+                document_ids=identities, shared_prefix_tokens=prefixes, excluded=dict(excluded),
+                shared_prefix_working_set_gib=sum(prefixes)//16*block_bytes/1024**3)
 
 
 def metrics_summary(records, events, begin, end):
@@ -86,7 +148,10 @@ def run_worker(opts, port=None, metrics_port=None):
     from vllm.v1.engine.llm_engine import LLMEngine
 
     config = read(opts.run/'config.json')
-    requests = read(opts.run/'workload.json')['requests']
+    workload = read(opts.run/'workload.json')
+    requests = workload['requests']
+    if 'templates' in workload:
+        requests = [dict(workload['templates'][row['template_index']], **row) for row in requests]
     transfer = KVTransferConfig(**connector_settings(port)) if port is not None else None
     args = EngineArgs(model=config['model'], dtype='bfloat16', tensor_parallel_size=1,
                       max_model_len=MODEL_LEN, max_num_seqs=256, max_num_batched_tokens=8192,
@@ -189,6 +254,7 @@ def run_worker(opts, port=None, metrics_port=None):
         delta = {key: after.get(key, 0)-before.get(key, 0)
                  for key in ('num_chunks_loaded', 'num_finished_stores', 'l1_evicted')}
         summary = dict(gpu=opts.gpu, capacity_gib=opts.capacity, native=opts.native,
+                       workload=config.get('workload', 'overview-source'),
                        measurement_begin_s=begin, measurement_end_s=end, measurement_seconds=end-begin,
                        planned_warmup_s=opts.warmup, planned_end_s=opts.duration,
                        submitted=cursor, scheduled=total, qps=config['qps'], dataset=config['dataset'],
@@ -284,7 +350,7 @@ def run_batch(opts, directory, capacities, native, warmup, duration):
 
 def summarize(output, batches):
     records = [entry['summary'] for entries in batches.values() for entry in entries]
-    fields = ('dataset', 'gpu', 'capacity_gib', 'native', 'qps', 'measurement_begin_s',
+    fields = ('dataset', 'workload', 'gpu', 'capacity_gib', 'native', 'qps', 'measurement_begin_s',
               'measurement_end_s', 'measurement_seconds', 'output_tokens_per_s',
               'mean_ttft_s', 'p95_ttft_s', 'loaded_kv_tokens', 'mean_running', 'mean_waiting',
               'first_missing', 'steady_waiting_start', 'steady_waiting_end', 'stores', 'cpu_evictions')
@@ -301,7 +367,7 @@ def summarize(output, batches):
     for key, entries in groups.items():
         means[key] = {field: statistics.mean(r[field] for r in entries if r[field] is not None)
                       if any(r[field] is not None for r in entries) else None
-                      for field in fields if field not in ('dataset', 'gpu', 'native')}
+                      for field in fields if field not in ('dataset', 'workload', 'gpu', 'native')}
         means[key]['replicates'] = len(entries)
     save(output/'means.json', means)
     baseline = {r['gpu']:r for r in records if r['native']}
@@ -377,6 +443,8 @@ def controller(opts):
     config_file = opts.output/'config.json'
     config = dict(dataset=opts.dataset, trace=str(opts.trace), trace_sha256=sha256(opts.trace),
                   model=str(opts.model), gpu_ids=opts.gpus, qps=opts.qps, gpu_blocks=opts.gpu_blocks,
+                  workload=opts.workload,
+                  working_set_gib=opts.working_set_gib if opts.workload=='selected-cycle' else None,
                   capacities_gib=list(CAPACITIES), window=opts.window,
                   planned_warmup_s=opts.warmup, planned_end_s=opts.duration, drain=opts.drain,
                   mode=opts.mode, rounds=opts.rounds, recovery_enabled=False,
@@ -398,7 +466,10 @@ def controller(opts):
         save(manifest, selected)
     save(config_file, config)
     print(json.dumps(dict(dataset=opts.dataset, requests=len(selected['requests']), qps=opts.qps,
-                          source_order='file', source_eos=opts.dataset=='loogle',
+                          source_order=selected['source_order'], source_eos=opts.dataset=='loogle',
+                          workload=opts.workload,
+                          selected_groups=len(selected.get('document_ids', [])),
+                          shared_prefix_gib=selected.get('shared_prefix_working_set_gib'),
                           measure_begin=max(opts.warmup,opts.duration-opts.window), measure_end=opts.duration)), flush=True)
     if opts.prepare_only:
         return
@@ -435,6 +506,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=('run', 'worker', 'plot'))
     parser.add_argument('--dataset', choices=tuple(TRACES))
+    parser.add_argument('--workload', choices=('overview-source', 'selected-cycle'), default='overview-source')
+    parser.add_argument('--working-set-gib', type=float, default=40)
     parser.add_argument('--model', type=Path, default=Path(os.getenv('MODEL', ROOT/'models/Qwen3-8B')))
     parser.add_argument('--trace', type=Path)
     parser.add_argument('--gpus', nargs=4, type=int, default=[4, 5, 6, 7])
@@ -444,7 +517,7 @@ def main():
     parser.add_argument('--duration', type=float)
     parser.add_argument('--drain', type=float, default=600)
     parser.add_argument('--gpu-blocks', type=int, default=11780)
-    parser.add_argument('--window', type=float, default=60)
+    parser.add_argument('--window', type=float)
     parser.add_argument('--rounds', type=int, default=4, choices=(1, 2, 3, 4))
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--no-plot', action='store_true')
@@ -480,11 +553,14 @@ def main():
     if opts.qps != expected_qps[opts.dataset]:
         parser.error('This run must use the current Overview source QPS')
     if opts.warmup is None:
-        opts.warmup = 60
+        opts.warmup = 600 if opts.workload=='selected-cycle' else 60
     if opts.duration is None:
-        opts.duration = 300
-    if (not all(math.isfinite(v) for v in (opts.warmup, opts.duration, opts.drain, opts.window))
-            or not 0 < opts.warmup < opts.duration or opts.drain <= 0 or opts.window <= 0):
+        opts.duration = 2400 if opts.workload=='selected-cycle' else 300
+    if opts.window is None:
+        opts.window = 1800 if opts.workload=='selected-cycle' else 60
+    if (not all(math.isfinite(v) for v in (opts.warmup, opts.duration, opts.drain, opts.window, opts.working_set_gib))
+            or not 0 < opts.warmup < opts.duration or opts.drain <= 0 or opts.window <= 0
+            or opts.working_set_gib <= 0):
         parser.error('Require 0 < warmup < duration, positive drain and measurement window')
     if len(set(opts.gpus)) != 4 or min(opts.gpus)<0 or opts.gpu_blocks <= 0:
         parser.error('Require four distinct nonnegative GPU indices and a positive GPU block count')

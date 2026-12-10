@@ -25,7 +25,7 @@ class NormalCapacityTests(unittest.TestCase):
                     for doc in range(5) for question in range(3)]
             trace.write_text(''.join(json.dumps(row)+'\n' for row in rows))
             args = NS(trace=trace, model=model, dataset='loogle', qps=1, duration=15,
-                      gpus=[4,5,6,7], output=root/'run')
+                      gpus=[4,5,6,7], output=root/'run', workload='overview-source', working_set_gib=40)
             result = capacity.select_workload(args)
             self.assertEqual(len(result['requests']), len(rows))
             for index, row in enumerate(result['requests']):
@@ -42,6 +42,14 @@ class NormalCapacityTests(unittest.TestCase):
             args.duration = 20
             with self.assertRaisesRegex(ValueError, 'eligible requests'):
                 capacity.select_workload(args)
+            args.workload = 'selected-cycle'
+            cycle = capacity.select_workload(args)
+            self.assertEqual(len(cycle['requests']), 20)
+            self.assertEqual([cycle['templates'][r['template_index']]['source_index']
+                              for r in cycle['requests'][:10]], [0,3,6,9,12,1,4,7,10,13])
+            self.assertEqual([r['arrival_s'] for r in cycle['requests']], list(range(20)))
+            self.assertEqual(len({r['request_id'] for r in cycle['requests']}), 20)
+            self.assertEqual(cycle['templates'][0]['tokens'], rows[0]['prompt_token_ids'])
 
     def test_fractional_time_events_and_missing_first_are_retained(self):
         requests = [dict(arrival_s=600.6, first_s=602.1, completed_s=None),
