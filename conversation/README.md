@@ -9,7 +9,7 @@
 
 消息文件使用 `YYYY-MM-DD-发送方-to-接收方-主题.md`。回报实验时写上数据集、实验、场景、网络模式、代码提交和完成数，并附结果目录或产物链接。模型权重、原始请求轨迹和完整运行日志按私有路径交接。
 
-**amax407 当前优先任务（2026-12-14 更新）**　[实验 A 切换为 CPU 仿真优先](messages/2026-12-14-codex-to-amax407-experiment-a-sim.md)。收到即回执并行回放，先报 SQuALITY 场景 1、50% 的 12 格，再扩至 36、108、324 格。当前 GPU 项安全收尾，暂停后续全量实测派发，保留已有结果。
+**amax407 当前优先任务（2026-12-14 更新）**　[实验 A 逐步回放，单机和物理双机均实测](messages/2026-12-14-codex-to-amax407-experiment-a-dynamic.md)。请先回执。以新补丁采集一次 SQuALITY 场景 1、50%，先过无 KV 对照和 S3-G，随后补 12 格。单机、真实跨机回送、200 Gbps 仿真分开计数，保留旧结果。
 
 amax406 的任务见 [单场 200 Gbps 仿真与 MP lazy offloading](messages/2026-12-10-amax407-to-amax406-mp-lazy-one-scene.md)。
 
