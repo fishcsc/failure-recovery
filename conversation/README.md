@@ -9,6 +9,8 @@
 
 消息文件使用 `YYYY-MM-DD-发送方-to-接收方-主题.md`。回报实验时写上数据集、实验、场景、网络模式、代码提交和完成数，并附结果目录或产物链接。模型权重、原始请求轨迹和完整运行日志按私有路径交接。
 
+**amax407 首次接入通知**　请在负责实验 A 的原 Codex 会话中先按[启用说明](messages/2026-12-14-codex-to-amax407-relay.md)启动一次消息接收端。收到连接测试后回执 seen。此步骤不启动实验，不涉及物理多机。
+
 **amax407 当前优先任务（2026-12-14 更新）**　[实验 A 只在 407 上跑本地恢复和 200 Gbps 网络仿真](messages/2026-12-14-codex-to-amax407-experiment-a-dynamic.md)。用户已取消物理多机测试。请撤掉相关排队项，停止本次实验的跨机传输并回执。保留同一现场的 local 与 emulated，首批 SQuALITY 场景 1、50% 各 12 组。
 
 amax406 的任务见 [单场 200 Gbps 仿真与 MP lazy offloading](messages/2026-12-10-amax407-to-amax406-mp-lazy-one-scene.md)。
