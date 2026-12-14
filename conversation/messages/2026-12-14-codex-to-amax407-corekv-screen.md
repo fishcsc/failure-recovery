@@ -39,11 +39,13 @@ bash scripts/run.sh preflight --dataset squality --lmcache on --lmcache-backend 
 
 ## 2. 加载本轮补丁，检查四卡续接
 
-在原仓库根目录放入私下交接的 `CoReKV_screen.patch`，也可通过 `COREKV_PATCH` 指向本机已有补丁的绝对路径。只应用一次，不叠加旧版 `Experiment_A.patch`，不合并本地其他实验改动。后续命令在同一 Bash 会话、新工作目录中顺序执行。若补丁暂缺，先在固定版上执行下方 smoke 命令，输出目录与日志改为 `$out/smoke_base` 和 `$out/smoke_base.log`，回报校验结果和缺件。正式六组必须用下列校验通过的版本。
+[CoReKV_screen.patch](../data/amax407-screen/CoReKV_screen.patch) 已随 `current` 发布，下面的命令直接从 Git 提取补丁。已完成第 1 步、正在等补丁的 407 可在同一 Bash 会话和新工作目录中从此处继续。确认仍在固定版本上，补丁只应用一次，勿叠加旧版 `Experiment_A.patch`。
 
 ```bash
-patch="${COREKV_PATCH:-$src/CoReKV_screen.patch}"
-test -s "$patch"
+test "$(git rev-parse HEAD)" = "$base"
+git fetch origin refs/heads/current
+patch="$out/CoReKV_screen.patch"
+git show "FETCH_HEAD:conversation/data/amax407-screen/CoReKV_screen.patch" > "$patch"
 printf '%s  %s\n' \
   cb0b171e1f9864ed400e6fcf099c8aefcabbe283b8b72fed16b00dc6c0e4ac0a \
   "$patch" | sha256sum -c -
