@@ -1,0 +1,1660 @@
+diff --git a/deployment/branch_link.py b/deployment/branch_link.py
+new file mode 100644
+index 0000000..b8271f3
+--- /dev/null
++++ b/deployment/branch_link.py
+@@ -0,0 +1,123 @@
++"""Paired two-host data-plane trial. SSH to a configured, trusted lab CPU peer.
++
++Pre-stage the immutable pages on the peer outside timing. Run the final
++clear-and-resend round in real time. Clock + receipt deadline are LOCAL to
++the receiver. Never count a partial page or use the source file as fallback.
++"""
++import hashlib
++import json
++import os
++from pathlib import Path
++import re
++import shlex
++import subprocess
++import time
++from failure_recovery.branch_replay import check
++
++
++# No network listener, remote file, object deserialization or remote shell input.
++SENDER = r"""
++import sys,json,time,os
++from pathlib import Path
++r,w=sys.stdin.buffer,sys.stdout.buffer
++def line(x):
++    w.write((json.dumps(x)+'\n').encode())
++    w.flush()
++def exact(n):
++    b=r.read(n)
++    if len(b)!=n: raise EOFError('short staging stream')
++    return b
++line(Path('/proc/sys/kernel/random/boot_id').read_text().strip())
++h=json.loads(r.readline())
++size=h['size']
++avail=next(int(x.split()[1])*1024 for x in open('/proc/meminfo') if x.startswith('MemAvailable:'))
++if h['count']*size > avail-2*1024**3: raise MemoryError('insufficient peer staging RAM')
++line('send')
++pages=[exact(size) for _ in range(h['count'])]
++pad=bytes(size)
++line('staged')
++if exact(1)!=b'G': raise ValueError('missing go')
++start=time.monotonic()
++for dt,idx in h['order']:
++    if dt>h['window']: break
++    time.sleep(max(0.,dt-(time.monotonic()-start)))
++    if time.monotonic()-start>h['window']: break
++    w.write(pages[idx] if idx>=0 else pad)
++    w.flush()
++"""
++
++
++def peer_command(peer):
++    check(re.fullmatch(r'(?:[A-Za-z0-9_][.A-Za-z0-9_-]*@)?[A-Za-z0-9_][.A-Za-z0-9_-]*',peer),
++          'Set a trusted SSH user@host or host alias')
++    return ['ssh','-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','Compression=no',
++            '-o','ConnectTimeout=15','-o','ServerAliveInterval=10','-o','ServerAliveCountMax=3',
++            peer,'python3 -u -c '+shlex.quote(SENDER)]
++
++
++def wire_jobs(state):
++    wire = state['wire']
++    jobs = sorted((wire['ready'][key]-wire['start'],rank,w,key)
++                  for rank,(w,key) in enumerate(wire['transfers']) if key in wire['ready'])
++    window = state['cutoff']-wire['start']
++    check(window>=0 and all(dt>=0 for dt,_,_,_ in jobs),'Invalid release time')
++    return jobs,window
++
++
++def transmit(cmd, state, slots, read_page, write_page, *, loopback_test=False):
++    jobs,window = wire_jobs(state)
++    size = state['block_bytes']
++    indices = {}
++    # Retired pages consume bandwidth too, but cannot supply KV to a survivor.
++    order = [[dt,indices.setdefault(key,len(indices)) if key in slots else -1] for dt,_,_,key in jobs]
++    header = dict(size=size,count=len(indices),order=order,window=window)
++    arrived = {}
++    received = padding = late = 0
++    started = time.monotonic()
++    with subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE) as p:
++        try:
++            peer = json.loads(p.stdout.readline())
++            local = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
++            check(loopback_test or (peer and peer!=local),'Physical peer must be on a second OS host')
++            p.stdin.write((json.dumps(header)+'\n').encode())
++            p.stdin.flush()
++            check(json.loads(p.stdout.readline())=='send','Peer memory check failed')
++            sums = {}
++            for k in indices:
++                raw = read_page(k)
++                check(len(raw)==size,'Staging page too short')
++                sums[k] = hashlib.sha256(raw).digest()
++                p.stdin.write(raw)
++            p.stdin.flush()
++            check(json.loads(p.stdout.readline())=='staged','Incomplete pre-stage')
++            start = time.monotonic()
++            p.stdin.write(b'G')
++            p.stdin.flush()
++            p.stdin.close()
++            for dt,_,w,k in jobs:
++                raw = p.stdout.read(size)
++                elapsed = time.monotonic()-start
++                if not raw:
++                    break
++                check(len(raw)==size, 'Partial network page')
++                received += 1
++                if elapsed>window:
++                    late += 1
++                    continue
++                if k not in slots:
++                    padding += 1
++                    continue
++                check(hashlib.sha256(raw).digest()==sums[k], 'Network KV integrity failure')
++                write_page(slots[k],raw)
++                arrived[w,k] = min(state['cutoff'],state['wire']['start']+elapsed)
++            check(p.stdout.read(1)==b'' and p.wait(timeout=30)==0, 'Peer sender failed')
++        except BaseException:
++            if p.poll() is None:
++                p.kill()
++            raise
++    stats = dict(kind='loopback-test' if loopback_test else 'physical-ssh-final-round',
++        protocol='clear-and-resend', staging_s=start-started, window_s=window,
++        stream_s=time.monotonic()-start, unique_staged=len(indices), planned_copies=len(jobs),
++        received_copies=received, padding_on_time=padding, late_copies=late, usable_copies=len(arrived),
++        received_bytes=received*size)
++    return arrived,stats
+diff --git a/failure_recovery/branch_capture.py b/failure_recovery/branch_capture.py
+new file mode 100644
+index 0000000..dd91de4
+--- /dev/null
++++ b/failure_recovery/branch_capture.py
+@@ -0,0 +1,222 @@
++"""Private, single-host recording and recovery warm start for branch_a.py.
++
++No object deserialization or CUDA fork. Recreate survivor control state by
++feeding its recorded hidden states through the normal eager runner, check
++scheduler and cache digests, reload backing pages, then remove the hook.
++"""
++import gzip
++import hashlib
++import json
++import time
++from pathlib import Path
++from .branch_replay import check, digest, read, save
++from .cpu_kv import KVTransfer, SharedKVPool, SourceKVBackup, _key
++
++
++class Recorder:
++    def __init__(self,path):
++        self.out = gzip.open(path,'wt',compresslevel=1)
++        self.seen = {}
++        self.steps = 0
++
++    def step(self,r,t):
++        from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
++        sched = r.scheduler
++        ids = r.internal_ids
++        live = {ids[key]:req for key,req in sched.requests.items()}
++        self.steps += 1
++        event = dict(step=self.steps,at=t,removed=sorted(self.seen.keys()-live.keys()),
++                     running=[ids[q.request_id] for q in sched.running],
++                     waiting=[ids[q.request_id] for queue in (sched.skipped_waiting,sched.waiting)
++                              for q in queue],new=[],state=[])
++        # Connectors may temporarily retain request records outside either queue.
++        event.update(completed=getattr(r,'branch_completed',[]),scheduled=getattr(r,'native_schedule',[]),
++                     held=sorted(live.keys()-set(event['running'])-set(event['waiting'])))
++        for rid in event['removed']:
++            self.seen.pop(rid)
++        for rid,q in live.items():
++            if rid not in self.seen:
++                event['new'].append([rid,list(q.prompt_token_ids),r.normal[rid]['arrival_s']])
++            g,b = self.seen.get(rid,(0,0))
++            end = max(0,(q.num_tokens-1)//16)
++            check(len(q.output_token_ids)>=g and end>=b and end<=len(q.block_hashes),
++                  'Unexpected speculative rollback or missing block hashes')
++            keys = [_key(make_block_hash_with_group_id(k,0)) for k in q.block_hashes[b:end]]
++            event['state'].append([rid,q.num_computed_tokens,list(q.output_token_ids[g:]),keys])
++            self.seen[rid] = len(q.output_token_ids),end
++        self.out.write(json.dumps(event,separators=(',',':'))+'\n')
++
++
++def cache_state(r):
++    # Include APC contents, free-list order, live physical allocation and partial pages.
++    s = r.scheduler
++    pool = s.kv_cache_manager.block_pool
++    pages = [[b.block_id,_key(b.block_hash),b.block_hash_num_tokens,b.ref_cnt]
++             for b in pool.blocks]
++    tables = [[r.internal_ids[q.request_id],[None if b is None else b.block_id
++              for b in s.kv_cache_manager.get_blocks(q.request_id).blocks[0]]] for q in s.running]
++    return dict(native=digest(r.journal.native_state(s,r.internal_ids,r.cursor)),
++                apc=digest([pages,tables,[b.block_id for b in pool.free_block_queue.get_all_free_blocks()]]),
++                schedule=r.branch_steps.hexdigest())
++
++
++def page_map(r):
++    if r.worker:
++        return {str(b.block_id):b.block_id for b in r.scheduler.kv_cache_manager.block_pool.blocks
++                if not b.is_null and (b.ref_cnt or b.block_hash is not None)}
++    mapping = {}
++    for q in r.scheduler.running:
++        keys = SourceKVBackup.request_keys(q)
++        n = min(q.num_computed_tokens//16,len(keys))
++        blocks = r.scheduler.kv_cache_manager.get_blocks(q.request_id).blocks[0]
++        check(len(blocks)>=n,'Short active KV table')
++        for i,b in enumerate(blocks[:n]):
++            check(b is not None and not b.is_null and b.block_hash is not None
++                  and _key(b.block_hash)==keys[i], 'GPU and request block identity mismatch')
++            mapping.setdefault(keys[i],b.block_id)
++    return mapping
++
++
++def pages(r, path, mapping, load=False, expected=None):
++    # Bounded pinned staging buffer. Store byte-for-byte native all-layer pages.
++    n = r.args.calibration_block_bytes
++    batch = max(1,128*1024**2//n)
++    ids = list(mapping.values())
++    sums = []
++    seconds = 0.
++    with SharedKVPool(0,batch*n) as pool:
++        transfer = KVTransfer(r.engine,r.scheduler,pool.share())
++        try:
++            check(n==transfer.block_bytes, 'Physical KV block size mismatch')
++            if load:
++                check(expected['signature']==transfer.signature and expected['mapping']==mapping,
++                      'Different survivor layout')
++            with open(path,'rb' if load else 'xb') as raw:
++                for i in range(0,len(ids),batch):
++                    chunk = ids[i:i+batch]
++                    size = len(chunk)*n
++                    if load:
++                        data = raw.read(size)
++                        check(len(data)==size,'Truncated survivor KV')
++                        transfer.memory[:size] = data
++                    op = transfer.copy(chunk,list(range(len(chunk))),not load)
++                    op['end'].synchronize()
++                    seconds += op['begin'].elapsed_time(op['end'])/1000
++                    if not load:
++                        data = transfer.memory[:size]
++                        check(raw.write(data)==size,'Short write')
++                    if r.worker:
++                        sums.append(hashlib.sha256(data).hexdigest())
++                    else:
++                        view = memoryview(data)
++                        sums.extend(hashlib.sha256(view[j:j+n]).hexdigest() for j in range(0,size,n))
++                if load:
++                    check(not raw.read(1) and sums==expected['sums'],'Survivor KV integrity failure')
++            return dict(mapping=mapping,signature=transfer.signature,sums=sums,seconds=seconds,
++                        bytes=n*len(ids), block_bytes=n)
++        finally:
++            transfer.close()
++
++
++class Tape:
++    """Dense TP=1 eager-only acceleration. No GPU forward substitution after the barrier."""
++    def __init__(self, runner, path, load):
++        import torch
++        self.torch = torch
++        self.path = path
++        self.load = load
++        self.records = read(path.with_suffix('.json')) if load else []
++        self.pos = 0
++        self.file = path.open('rb' if load else 'xb')
++        core = runner.engine.engine_core.engine_core
++        mr = core.model_executor.driver_worker.worker.model_runner
++        self.model = getattr(mr,'model',None)
++        if self.model is None:
++            self.model = mr.get_model()
++        self.orig = self.model.forward
++        self.model.forward = self.call
++
++    def call(self,*a,**kw):
++        torch = self.torch
++        # Dense Qwen inputs. Verify exact token IDs and positions before consuming a record.
++        fields = [kw.get(k, a[i] if i<len(a) else None) for i,k in enumerate(('input_ids','positions'))]
++        check(all(torch.is_tensor(x) for x in fields),'Unknown dense forward ABI; use native capture')
++        tag = digest([x.detach().cpu().tolist() for x in fields])
++        if self.load:
++            rec = self.records[self.pos]
++            check(tag==rec['input'], 'Background forward inputs differ')
++            data = bytearray(rec['size'])
++            check(self.file.readinto(data)==len(data) and hashlib.sha256(data).hexdigest()==rec['sha'],
++                  'Bad hidden-state record')
++            dtype = {'torch.bfloat16':torch.bfloat16,'torch.float16':torch.float16,
++                     'torch.float32':torch.float32}[rec['dtype']]
++            result = torch.frombuffer(data,dtype=dtype).reshape(rec['shape']).to(fields[0].device)
++        else:
++            result = self.orig(*a,**kw)
++            check(torch.is_tensor(result),'Unsupported model result; use native capture')
++            raw = result.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes()
++            self.records.append(dict(size=len(raw),sha=hashlib.sha256(raw).hexdigest(),
++                                     shape=list(result.shape),dtype=str(result.dtype),input=tag))
++            check(self.file.write(raw)==len(raw),'Short tape write')
++        self.pos += 1
++        return result
++
++    def close(self,validate):
++        self.model.forward = self.orig
++        self.file.close()
++        if validate:
++            check(self.pos==len(self.records) and self.pos>0,'Survivor tape coverage mismatch')
++            if not self.load:
++                save(self.path.with_suffix('.json'),self.records)
++
++
++def begin(r):
++    root = Path(r.args.branch_root)
++    r.branch_steps = hashlib.sha256()
++    r.branch_recorder = r.branch_tape = None
++    if r.worker==0:
++        r.branch_recorder = Recorder(root/'source.jsonl.gz')
++    elif r.args.branch_background=='tape' and not getattr(r.args,'branch_native_check',False):
++        r.branch_tape = Tape(r,root/f'forward{r.worker}.bin',r.args.branch_trial)
++
++
++def step(r,ended):
++    s = r.scheduler
++    row = [r.cursor,r.native_schedule,r.branch_completed,[[r.internal_ids[q.request_id],q.num_computed_tokens,
++                      len(q.output_token_ids),q.output_token_ids[-1] if q.output_token_ids else None]
++                     for q in s.running]]
++    r.branch_steps.update(json.dumps(row,separators=(',',':')).encode())
++    if r.branch_recorder:
++        r.branch_recorder.step(r,ended)
++
++
++def close(r,validate=False):
++    if getattr(r,'branch_tape',None):
++        tape,r.branch_tape = r.branch_tape,None
++        tape.close(validate)
++    if getattr(r,'branch_recorder',None):
++        rec,r.branch_recorder = r.branch_recorder,None
++        rec.out.close()
++
++
++def barrier(r,before):
++    close(r,True)
++    root = Path(r.args.branch_root)
++    meta, raw = root/f'worker{r.worker}.json', root/f'kv{r.worker}.bin'
++    state = cache_state(r)
++    mapping = page_map(r)
++    if r.args.branch_trial:
++        saved = read(meta)
++        check(saved['state']==state,'Survivor native state, step history, APC or free list differs')
++        if r.args.branch_background=='tape' and not r.args.branch_native_check:
++            pages(r,raw,mapping,True,saved['pages'])
++        before.update(prefailure_verified=True,branch_state=state)
++    else:
++        if r.worker==0 or r.args.branch_background=='tape':
++            values = pages(r,raw,mapping)
++        else:
++            values = None
++        save(meta,dict(state=state,pages=values))
++        if r.worker==0:
++            check(len(mapping)==before['actual_full_kv']['blocks'],'Fault KV deduplication mismatch')
++            save(root/'fault.json',before)
+diff --git a/failure_recovery/branch_portable.py b/failure_recovery/branch_portable.py
+new file mode 100644
+index 0000000..90b6d45
+--- /dev/null
++++ b/failure_recovery/branch_portable.py
+@@ -0,0 +1,80 @@
++"""Export only the equality/order structure needed by this CPU scheduler.
++
++Each token is replaced with its sibling rank in the trie of recorded input
++and output tokens. No vocabulary IDs, KV, hashes, text, host paths or model
++states leave the private capture. Arrival patterns and lengths are retained.
++"""
++import gzip
++import json
++from .branch_replay import read, save, check
++
++
++def ranks(tokens):
++    # For adjacent lexicographically sorted strings, the first unequal
++    # position introduces the next child of the common prefix.
++    result = {}
++    prior, labels = [], []
++    for rid,seq in sorted(tokens.items(),key=lambda item:item[1]):
++        j=0
++        while j<min(len(prior),len(seq)) and prior[j]==seq[j]:
++            j+=1
++        v=labels[:j]+[0]*(len(seq)-j)
++        if j<len(prior) and j<len(seq):
++            v[j]=labels[j]+1
++        result[rid]=v
++        prior,labels=seq,v
++    return result
++
++
++def export(src, dest, cfg):
++    path=src/'source.jsonl.gz'
++    ids={}
++    def anon(rid):
++        return ids.setdefault(rid,'r'+str(len(ids)))
++    tokens={}
++    with gzip.open(path,'rt') as f:
++        for line in f:
++            ev=json.loads(line)
++            for rid,prompt,_ in ev['new']:
++                check(rid not in tokens,'Reused ID')
++                tokens[rid]=prompt
++            for rid,_,more,_ in ev['state']:
++                tokens[rid].extend(more)
++    masks=ranks(tokens)
++    del tokens
++    offsets,keys={},{}
++    dest.mkdir(parents=True,exist_ok=True)
++    with gzip.open(path,'rt') as f, gzip.open(dest/'source.jsonl.gz','wt') as out:
++        for line in f:
++            ev=json.loads(line)
++            row={k:ev[k] for k in ('step','at')}
++            row.update({k:[anon(r) for r in ev[k]] for k in ('waiting','removed','running')})
++            row['held']=[anon(r) for r in ev.get('held',[])]
++            row['new']=[]
++            row['state']=[]
++            for rid,prompt,arrival in ev['new']:
++                offsets[rid]=len(prompt)
++                row['new'].append([anon(rid),masks[rid][:len(prompt)],arrival])
++            for rid,computed,more,added in ev['state']:
++                i=offsets[rid]
++                offsets[rid]+=len(more)
++                row['state'].append([anon(rid),computed,masks[rid][i:offsets[rid]],
++                    [keys.setdefault(k,'b'+str(len(keys))) for k in added]])
++            out.write(json.dumps(row,separators=(',',':'))+'\n')
++    fault=read(src/'fault.json')
++    checkpoints=[]
++    for r in fault['checkpoints']:
++        rid=r['request_id']
++        n=len(r['prompt_token_ids'])
++        mask=masks[rid]
++        check(len(mask)==n+len(r['generated_token_ids']),'Fault tokens inconsistent')
++        checkpoints.append(dict(request_id=anon(rid),source_computed_tokens=r['source_computed_tokens'],
++            prompt_token_ids=mask[:n],generated_token_ids=mask[n:]))
++    save(dest/'fault.json',dict(checkpoints=checkpoints))
++    original=read(src/'worker0.json')['pages']['mapping']
++    save(dest/'worker0.json',dict(pages=dict(signature='cpu-screen-only',
++                                            mapping={keys[k]:i for i,k in enumerate(original)})))
++    header={k:cfg[k] for k in ('dataset','scene','scale','slots','cutoff','observed_d2h_gbs','min_shared','split')}
++    header.update(status='portable-cpu-only',ref=dict(block_bytes=cfg['ref']['block_bytes']))
++    save(dest/'capture.json',header)
++    return header
+diff --git a/failure_recovery/branch_replay.py b/failure_recovery/branch_replay.py
+new file mode 100644
+index 0000000..f3f1f46
+--- /dev/null
++++ b/failure_recovery/branch_replay.py
+@@ -0,0 +1,278 @@
++"""CPU-only event replay. One independent source pool, plan and DMA timeline per arm."""
++from collections import Counter, deque
++import gzip
++import hashlib
++import json
++import math
++from pathlib import Path
++from statistics import mean
++from types import SimpleNamespace as Row
++
++from . import cpu_kv as kv, scheduling as sched
++from deployment.backup_network import schedule_round, mask_assignments, remote_prefix_credits
++from deployment.group_append_local import append_local_groups
++from deployment.remote_recovery_placement import estimate_work
++
++POLICIES = ('request-fifo','recovery-queue-fifo','group-prefix-priority')
++MODES = ('S0','S1','S2','S3')
++WORKERS = [1,2,3]
++
++
++def check(ok, message):
++    if not ok:
++        raise ValueError(message)
++
++
++def read(path):
++    with open(path, encoding='utf-8') as f:
++        return json.load(f)
++
++
++def save(path, obj):
++    path = Path(path)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    tmp = path.with_suffix(path.suffix+'.tmp')
++    with tmp.open('w', encoding='utf-8') as f:
++        json.dump(obj, f, allow_nan=False, separators=(',',':'))
++    tmp.replace(path)
++
++
++def digest(x):
++    return hashlib.sha256(json.dumps(x, sort_keys=True, separators=(',',':')).encode()).hexdigest()
++
++
++class History:
++    """Only apply deltas visible by this event. Capture order is part of the trace."""
++    def __init__(self):
++        self.live = {}
++        self.active = Counter()
++        self.t = -1.
++        self.step = 0
++
++    def apply(self, event):
++        t = event['at']
++        check(math.isfinite(t) and t >= self.t and event['step']==self.step+1, 'Bad event clock/sequence')
++        self.step += 1
++        self.t = t
++        running = []
++        seen = set()
++        changed = False
++        for rid in event['removed']:
++            old = self.live.pop(rid)
++            for key in old.keys:
++                self.active[key] -= 1
++                if not self.active[key]:
++                    del self.active[key]
++            changed = True
++        for rid, prompt, arrival in event['new']:
++            check(rid not in self.live, 'Duplicate admission')
++            self.live[rid] = Row(request_id=rid, prompt_token_ids=prompt, output_token_ids=[],
++                                 arrival_time=arrival, keys=[], candidates=[], computed=0)
++        for rid, computed, tokens, more in event['state']:
++            r = self.live[rid]
++            check(rid not in seen, 'Duplicate state')
++            seen.add(rid)
++            r.output_token_ids.extend(tokens)
++            r.keys.extend(more)
++            r.computed = computed
++            self.active.update(more)
++            n = len(r.prompt_token_ids)+len(r.output_token_ids)
++            check(0 <= computed <= n and len(r.keys)==max(0,(n-1)//16), 'Invalid prefix/length')
++        check(set(self.live)==seen, 'Incomplete event')
++        for rid in event['running']:
++            r = self.live[rid]
++            k = min(len(r.keys), r.computed//16)
++            if len(r.candidates)!=k:
++                r.candidates = [(rid,i,k,key,key) for i,key in enumerate(r.keys[:k])]
++                changed = True
++            running.append(r)
++        ordered = [r.request_id for r in running] + event['waiting'] + event.get('held',[])
++        check(len(ordered)==len(set(ordered)) and set(ordered)==seen, 'Inconsistent native queues')
++        self.running = running
++        return changed
++
++
++class Replay:
++    def __init__(self, mode, policy, slots, block_bytes, d2h_gbs, min_shared=16, split_factor=1.2):
++        check(mode in MODES and policy in POLICIES, 'Unknown experiment arm')
++        check(slots>0 and block_bytes>0 and math.isfinite(d2h_gbs) and d2h_gbs>0, 'Invalid budget/rate')
++        self.history = History()
++        self.mode, self.policy = mode, policy
++        self.block_bytes = block_bytes
++        self.per_block = block_bytes/(1e9*d2h_gbs)
++        self.min_shared, self.split_factor = min_shared, split_factor
++        self.index = kv.CheckpointIndex(slots)
++        self.pending, self.end = deque(), 0.
++        self.ready_at = {}
++        self.version = 0
++        self.plan = self.round = None
++        self.prior = ()
++        self.order, self.groups = [], {}
++        self.counters = Counter()
++
++    def publish(self, t):
++        # Publish all pages of an asynchronous copy together at its end event.
++        while self.pending and self.pending[0][0] <= t:
++            end, keys = self.pending.popleft()
++            self.index.complete(keys)
++            self.ready_at.update(dict.fromkeys(keys, end))
++
++    def advance(self, event):
++        h = self.history
++        check(event['at'] >= getattr(self,'t_last',-1.),'Event precedes last observation')
++        changed = h.apply(event)
++        self.publish(h.t)
++        self.observe()
++        # Inactive pending entries remain charged until DMA completes.
++        old = self.index.retain(h.active)
++        for key in old:
++            self.ready_at.pop(key)
++        self.counters['retired'] += len(old)
++        running = h.running
++        ids = tuple(r.request_id for r in running)
++        refresh = bool(running) and (not self.plan or h.step-self.plan['forecast_step']>=kv.GROUP_PLAN_REFRESH_STEPS)
++        if refresh:
++            ready = {r.request_id:16*len(self.index.prefix(r.keys)) for r in running}
++            self.order, self.groups, plan = kv.predict_backup_queues(running, WORKERS,
++                self.min_shared, self.split_factor, ready_prefix_tokens=ready, ready_mode=self.mode,
++                return_plan=True)
++            self.version += 1
++            self.plan = dict(plan, version=self.version, forecast_step=h.step, backup_step=h.step)
++        if (running and len(self.index.entries)<self.index.capacity
++                and (changed or old or refresh or ids!=self.prior)):
++            rows = [r.candidates for r in running]
++            selected = dict.fromkeys(self.index.entries, True)
++            owners = {}
++            for r in running:
++                n = next((i for i,k in enumerate(r.keys) if k not in selected),len(r.keys))
++                owners[r.request_id] = set(range(n))
++            fifo = self.policy == POLICIES[0]
++            choice = kv.choose_backup_blocks([b for row in rows for b in row] if fifo else [],
++                self.index.capacity, self.policy, h.live.values(), running,
++                prediction_cache=(None,self.order,self.groups), candidate_rows=None if fifo else rows,
++                selected=selected, owners=owners)
++            new = [key for key in choice['selected'] if key not in self.index.entries]
++            if new:
++                for key in new:
++                    check(self.index.reserve(key) is not None, 'Overcommitted DMA')
++                self.end = max(h.t,self.end)+self.per_block*len(new)
++                self.pending.append((self.end,new))
++                self.counters['submitted'] += len(new)
++                self.counters['batches'] += 1
++        self.prior = ids
++        if refresh:
++            # Published-network semantics: clear and resend the selected keys each refresh.
++            # Keep release timestamps even if one owner exits before failure.
++            transfers = {}
++            queues = self.plan['queues']
++            for rank in range(max(map(len,queues.values()),default=0)):
++                for w, queue in queues.items():
++                    if rank < len(queue):
++                        r = running[queue[rank]['cohort_index']]
++                        for key in r.keys:
++                            if key not in self.index.entries:
++                                break
++                            transfers.setdefault((w,key), None)
++            self.round = dict(start=h.t, transfers=list(transfers), ready={})
++            self.round_pending = {k for _,k in transfers}
++        self.observe()
++
++    def observe(self):
++        if self.round and self.round_pending:
++            for key in self.round_pending.intersection(self.ready_at):
++                self.round['ready'][key] = max(self.round['start'],self.ready_at[key])
++                self.round_pending.remove(key)
++
++    def freeze(self, cutoff):
++        h = self.history
++        check(h.t<=cutoff and math.isfinite(cutoff) and self.plan and h.running, 'Invalid fault boundary')
++        check(cutoff >= self.t_last if hasattr(self,'t_last') else True,'Cannot undo a publication')
++        self.t_last = cutoff
++        self.publish(cutoff)
++        self.observe()
++        refs = {}
++        for r in h.running:
++            n = len(self.index.prefix(r.keys))
++            refs[r.request_id] = r.keys[:n]
++        keys = set(k for ks in refs.values() for k in ks)
++        check(len(keys)<=self.index.capacity, 'Budget exceeded')
++        return dict(mode=self.mode, policy=self.policy, steps=h.step, cutoff=cutoff,
++            slots=self.index.capacity, block_bytes=self.block_bytes, selected=len(self.index.entries),
++            pending=len(self.index.entries)-self.index.ready_count, ready_count=self.index.ready_count,
++            usable=len(keys), forecasts=self.version, counters=dict(self.counters),
++            plan=self.plan, wire=dict(self.round,ready=dict(self.round["ready"])), refs=refs,
++            progress=[[r.request_id,r.computed,len(r.output_token_ids)] for r in h.running])
++
++
++def replay(path, arm, cutoff):
++    # Load one stream per arm. No request that exits early is omitted.
++    with gzip.open(path, 'rt') as stream:
++        for line in stream:
++            arm.advance(json.loads(line))
++    return arm.freeze(cutoff)
++
++
++def restore_types(state):
++    state['plan']['queues'] = {int(k):v for k,v in state['plan']['queues'].items()}
++    return state
++
++
++def deliveries(state, gbps):
++    check(math.isfinite(gbps) and gbps>0, 'Invalid network rate')
++    return {p:t for p,t in schedule_round(state['wire'],state['block_bytes'],gbps*1e9/8).items()
++            if t <= state['cutoff']}
++
++
++def bind(state, checkpoints, signature, epoch, empty=False):
++    # Compact only the contents physically available at failure into the import pool.
++    # The complete source archive is never mapped by a recovery worker.
++    restore_types(state)
++    check(state['progress']==[[r['request_id'],r['source_computed_tokens'],len(r['generated_token_ids'])]
++                              for r in checkpoints], 'Different fault cohort')
++    slots = {}
++    bound = []
++    for row in checkpoints:
++        refs = []
++        for i,key in enumerate([] if empty else state['refs'][row['request_id']]):
++            refs.append(dict(block_key=key, logical_block=i, generation=1,
++                             cpu_slot=slots.setdefault(key,len(slots))))
++        manifest = dict(signature=signature,epoch=epoch,version=1,blocks=refs,
++                        slots=[b['cpu_slot'] for b in refs],unpublished_ready_blocks=0)
++        bound.append(dict(row,cpu_kv=manifest))
++    check(len(slots)<=state['slots'], 'Corrupt import budget')
++    return bound, slots
++
++
++def assign(state, bound, delivered):
++    plan = state['plan']
++    config = plan['config']
++    remote = None if delivered is None else remote_prefix_credits(bound,config,delivered,state['cutoff'])
++    assignments, extra = append_local_groups(sched.restore_completed_recovery_plan,plan,bound,
++        'replan',config,fast=True,ready_by_worker=remote)
++    if remote is not None:
++        assignments = mask_assignments(assignments,delivered,state['cutoff'])
++        work = estimate_work(assignments,config,remote)['per_request']
++        for rows in assignments.values():
++            for row in rows:
++                row['estimated_prefill_tokens'] = work[row['request_id']]
++    return assignments, extra
++
++
++def metrics(state, assignments):
++    values, per_gpu, positions = [], {}, {}
++    for w, rows in assignments.items():
++        total = reads = 0
++        for rank,r in enumerate(rows):
++            rid = r['request_id']
++            check(rid not in positions, 'Duplicate assignment')
++            positions[rid] = (w,rank)
++            total += r['estimated_prefill_tokens']
++            reads += max(0,16*len(r['cpu_kv']['slots'])-r['shared_prefix_tokens'])
++            values.append(total)
++        per_gpu[w] = dict(n=len(rows),prefill=total,read_tokens=reads)
++    check(positions.keys()==state['refs'].keys(),'Lost request')
++    return dict(mode=state['mode'],policy=state['policy'],n=len(positions),
++                late=len(positions.keys()-set(state['plan']['request_ids'])),
++                mean_cumulative_tokens=mean(values),per_gpu=per_gpu,peak=max(a['prefill'] for a in per_gpu.values()),
++                prefill=sum(a['prefill'] for a in per_gpu.values()),read_tokens=sum(a['read_tokens'] for a in per_gpu.values()),
++                positions=positions, forecasts=state['forecasts'],source_usable=state['usable'],pending=state['pending'])
+diff --git a/failure_recovery/branch_trial.py b/failure_recovery/branch_trial.py
+new file mode 100644
+index 0000000..ceb3199
+--- /dev/null
++++ b/failure_recovery/branch_trial.py
+@@ -0,0 +1,131 @@
++"""Use recorded source metadata instead of starting another source engine."""
++import hashlib
++import mmap
++import os
++from pathlib import Path
++from statistics import mean
++import time
++from deployment.branch_link import peer_command, transmit
++from .branch_replay import read, save, check, bind, assign, deliveries, metrics, digest, WORKERS
++from .experiment import FailureCoordinator
++from .report import percentile
++from .scheduling import forwarding_assignment
++
++
++def prepare_pool(root, state, pool, slots, topology, rate, peer):
++    data = read(root/'worker0.json')['pages']
++    size = state['block_bytes']
++    indices = {k:i for i,k in enumerate(data['mapping'])}
++    check(size==data['block_bytes'] and size*state['slots']==pool.size,'Mismatched physical budget')
++    delivered = None
++    stats = dict(kind=topology)
++    with (root/'kv0.bin').open('rb') as f, mmap.mmap(pool.fd,pool.size) as memory:
++        def get(key):
++            i = indices[key]
++            raw = os.pread(f.fileno(),size,i*size)
++            check(len(raw)==size and hashlib.sha256(raw).hexdigest()==data['sums'][i],
++                  'Fault KV checksum failure')
++            return raw
++        def put(slot,raw):
++            check(0<=slot<state['slots'] and len(raw)==size,'Invalid staging write')
++            memory[slot*size:(slot+1)*size] = raw
++        if topology=='physical':
++            delivered,stats = transmit(peer_command(peer),state,slots,get,put)
++        else:
++            check(topology in ('local','emulated'), 'Unrecognized topology')
++            if topology=='emulated':
++                delivered = deliveries(state,rate)
++                stats.update(gbps=rate,protocol='clear-and-resend', delivered_copies=len(delivered))
++            allowed = set(slots) if delivered is None else {k for _,k in delivered}
++            for k,i in slots.items():
++                if k in allowed:
++                    put(i,get(k))
++    return delivered,stats
++
++
++def source_stub(worker,gpu,args,requests,arrivals,output,connection,context,**kwargs):
++    # Staged by the coordinator. No model or inference at the failed worker.
++    import traceback
++    try:
++        os.close(context.cpu_handle['fd'].detach())
++        if context.source_pool_registered is not None:
++            context.source_pool_registered.set()
++        root = Path(args.branch_root)
++        engine = read(root/'capture.json')['source_engine']
++        connection.send(dict(engine,kind='ready',worker=0,gpu=gpu))
++        connection.recv()
++        connection.send(dict(kind='pre_failure',worker=0))
++        check(connection.recv()['action']=='fail','Unexpected source resume')
++        connection.send(dict(kind='result',worker=0,failure_results={}))
++    except BaseException:
++        connection.send(dict(kind='error',worker=0,traceback=traceback.format_exc()))
++        raise
++    finally:
++        connection.close()
++
++
++class Trial(FailureCoordinator):
++    def dispatch(self):
++        a = self.args
++        s = self.snapshots[0] = a.branch_source
++        st = a.branch_state
++        check(all(self.snapshots[w]['prefailure_verified'] for w in WORKERS),
++              'Unverified survivor state')
++        # This clock excludes offline staging/warm start but includes actual dispatch.
++        failure = max(r['time_s'] for r in self.snapshots.values())
++        clock = time.perf_counter()
++        self.start = clock-failure
++        self.assignments,extra = assign(st,s['checkpoints'],a.branch_delivered)
++        self.forwarding = forwarding_assignment(s['waiting_requests'],s['future_requests'],WORKERS)
++        self.plan = dict(status='scheduled',failure_s=failure,
++                         append=extra, dispatch_ms=(time.perf_counter()-clock)*1000)
++        self.connections[0].send(dict(action='fail'))
++        for w in WORKERS:
++            self.connections[w].send(dict(action='recover',failure_s=failure,source_failure_s=failure,
++                timeline_start=self.start,checkpoints=self.assignments[w],forwarded=self.forwarding[w]))
++
++    def finalize(self):
++        check(len(self.acks)==3 and len(self.results)==4,'Incomplete barrier')
++        a = self.args
++        rows = [r for w in WORKERS for r in self.results[w]['recovery']]
++        expected = {r['request_id']:(w,r) for w in WORKERS for r in self.assignments[w]}
++        check(len(rows)==len(expected)==len(a.branch_state['refs'])>0,'Request count mismatch')
++        outputs = {}
++        selected = 0
++        for r in rows:
++            rid = r['original_request_id']
++            w,row = expected[rid]
++            check(rid not in outputs and w==r['target_worker'] and r.get('first_new_token_id') is not None,
++                  'Missing, duplicate or misrouted first token')
++            keys = [b['block_key'] for b in row['cpu_kv']['blocks']]
++            if a.branch_delivered is not None:
++                check(all((w,k) in a.branch_delivered for k in keys),'Undelivered page')
++            check(0<=r['cpu_loaded_tokens']<=16*len(keys),'Unexpected H2D')
++            check(r['cpu_load_bytes']==r['cpu_loaded_tokens']//16*a.calibration_block_bytes,
++                  'H2D byte count mismatch')
++            selected += len(keys)
++            if a.branch_drain:
++                check(r['status']=='completed' and r.get('continuation_sha256'),'Incomplete continuation')
++            outputs[rid] = r['continuation_sha256'] if a.branch_drain else r['first_new_token_id']
++        check(set(outputs)==set(expected),'Recovery coverage differs')
++        if a.branch_drain:
++            check(all(r['status']=='completed' for w in WORKERS for r in self.results[w]['normal'])
++                  and all(not self.results[w]['forwarded'] or all(r['status']=='completed'
++                    for r in self.results[w]['forwarded']) for w in WORKERS),'Background or forwarded traffic unfinished')
++
++        # Keep both definitions. Do not rename historical GPU TTFO in place.
++        q = [1000*(r['first_s']-r['enqueued_s']) for r in rows]
++        f = [r['ttfo_ms'] for r in rows]
++        check(all(y>=x>=0 for x,y in zip(q,f)), 'Invalid latency timestamps')
++        stats = metrics(a.branch_state,self.assignments)
++        stats.pop('positions')
++        result = dict(label='controlled-gpu-recovery',background=a.branch_background,
++            native_control=a.branch_native_check,link=a.branch_link,drain=a.branch_drain,
++            queue_to_output_mean_ms=mean(q),queue_to_output_p95_ms=percentile(q,95),
++            dispatch_to_output_mean_ms=mean(f),dispatch_to_output_p95_ms=percentile(f,95),
++            assigned_tokens=selected*16,h2d_tokens=sum(r['cpu_loaded_tokens'] for r in rows),
++            h2d_bytes=sum(r['cpu_load_bytes'] for r in rows),
++            actual_prefill=sum(r['prefill_to_first_tokens'] for r in rows),output_digest=digest(outputs),
++            arm=stats,dispatch_ms=self.plan['dispatch_ms'],verified_survivors=3)
++        save(self.output/'measurements.json',dict(summary=result,requests=rows,plan=self.plan))
++        return result
+diff --git a/failure_recovery/engine.py b/failure_recovery/engine.py
+index e7a2b15..6406c3b 100644
+--- a/failure_recovery/engine.py
++++ b/failure_recovery/engine.py
+@@ -510,6 +510,8 @@ def worker_main(worker, gpu, args, requests, arrivals, output, connection, conte
+             cache_salt=None, device_uuid=str(properties.uuid), device_name=properties.name,
+             free_bytes_before_engine=torch.cuda.mem_get_info(0)[0],
+             **workload_identity(requests, arrivals))
++        if worker and getattr(args,'branch_background',None)=='tape':
++            args.eager = True
+         with engine_session(args, worker, context, warmup_token) as engine:
+             scheduler = engine.engine_core.engine_core.scheduler
+             transfer = None
+@@ -643,7 +645,12 @@ class FailureRunner:
+ 
+         严格回放使用参考逻辑时间，故障后恢复实际计时；返回该实例结果，异常也执行清理。
+         """
++        branched = bool(getattr(self.args,'branch_root',None))
++        trial = getattr(self.args,'branch_trial',False)
+         try:
++            if branched:
++                from . import branch_capture
++                branch_capture.begin(self)
+             if getattr(self.args, 'cpu_kv_backup_gb', 0) and not self.full_calibration_at_fault:
+                 with self.profiler.stage('backup_setup'):
+                     if self.cpu_transfer is None:
+@@ -689,12 +696,15 @@ class FailureRunner:
+                     forced = self.journal.next_step()
+                     now = forced['start_s'] if forced else self.journal.data['failure_s']
+                     delay = now-(time.perf_counter()-self.start)
+-                    if delay>0:
++                    if delay>0 and not trial:
+                         if isinstance(self.cpu_backup, BackgroundKVBackup):
+                             self.cpu_backup.set_foreground_idle(not self.engine.has_unfinished_requests())
+                         with self.profiler.stage('replay_pacing'):
+                             time.sleep(min(delay,.05))
+                         continue
++                if (trial and self.paused and not self.args.branch_drain
++                        and all(r['first_s'] is not None for r in self.recovered.values())):
++                    break
+                 pending_due = self.cursor < len(self.arrivals) and self.arrivals[self.cursor] < self.args.max_duration
+                 if now >= self.args.max_duration and (
+                         now >= self.args.max_duration+self.args.recovery_drain
+@@ -734,7 +744,11 @@ class FailureRunner:
+                         now = forced['start_s'] if forced else time.perf_counter()-self.start
+                 if not self.paused and not forced and self.journal.mode!='replay' and self.failure_requested(now):
+                     continue
++                if branched and not self.paused:
++                    self.branch_completed = []
+                 self.execute_step(forced)
++                if branched and not self.paused and self.branch_executed:
++                    branch_capture.step(self, forced['end_s'])
+                 if forced is not None and self.journal.fault_only:
+                     # 参考点只约束提交节奏。空闲也消费这条记录，且不计作实际前向。
+                     self.journal.index += 1
+@@ -743,6 +757,8 @@ class FailureRunner:
+             raise
+         finally:
+             try:
++                if branched:
++                    branch_capture.close(self)
+                 self.close()
+             finally:
+                 if self.profiler.enabled and getattr(self.args,'profile_dir',None):
+@@ -855,7 +871,7 @@ class FailureRunner:
+         if self.failure_time is None and not self.journal.legacy_signature:
+             # 故障前的报告只需要原生调度总量；逐步回放只需要请求 ID 和 token 数。
+             self.prefailure_tokens = (scheduled.total_num_scheduled_tokens if allocation else 0)
+-            if self.journal.mode and not self.journal.fault_only:
++            if self.journal.mode and (not self.journal.fault_only or getattr(self.args,'branch_root',None)):
+                 self.native_schedule = [[self.internal_ids[rid], count]
+                                         for rid, count in allocation.items() if count > 0]
+         # 故障后的报告、旧日志和显式诊断仍然需要逐请求的实际调度细节。
+@@ -1041,6 +1057,9 @@ class FailureRunner:
+     def enter_failure_barrier(self, now):
+         """发布现场并等待父进程指令；源返回 False 结束，目标加载后返回 True。"""
+         before = self.capture_failure(now)
++        if getattr(self.args,'branch_root',None):
++            from .branch_capture import barrier
++            barrier(self,before)
+         self.connection.send(before)
+         if not self.connection.poll(self.args.startup_timeout):
+             raise TimeoutError('Failure snapshot barrier timed out')
+@@ -1246,6 +1265,7 @@ class FailureRunner:
+         self.batches.clear()
+         self.native_schedule, self.prefailure_tokens = [], 0
+         has_work = self.engine.has_unfinished_requests()
++        self.branch_executed = has_work
+         if isinstance(self.cpu_backup, BackgroundKVBackup) and not self.paused:
+             self.cpu_backup.set_foreground_idle(not has_work)
+         if has_work:
+@@ -1306,6 +1326,8 @@ class FailureRunner:
+                         metadata_updates.append(dict(request_id=result.request_id,
+                             new_tokens=(list(result.outputs[0].token_ids[state['last_tokens']:]) if result.outputs else []),
+                             completed=result.finished))
++                    if result.finished and not self.paused and hasattr(self,'branch_completed'):
++                        self.branch_completed.append(result.request_id)
+                     if result.finished and not valid_completion(result.outputs, tokens,
+                             state['output_length'], state.get('ignore_eos', True)):
+                         raise RuntimeError(f'Unexpected completion: {result.request_id}')
+@@ -1377,7 +1399,8 @@ class FailureRunner:
+                         state['prefill_to_first_tokens'] = state['prefill_scheduled_tokens']
+         else:
+             with self.profiler.stage('idle'):
+-                time.sleep(.01)
++                if not (forced and getattr(self.args,'branch_trial',False)):
++                    time.sleep(.01)
+             ended = time.perf_counter()-self.start
+             self.levels.update(running=0, waiting=0)
+         with self.profiler.stage('loop_bookkeeping'):
+diff --git a/failure_recovery/experiment.py b/failure_recovery/experiment.py
+index f9c2cea..5906038 100644
+--- a/failure_recovery/experiment.py
++++ b/failure_recovery/experiment.py
+@@ -73,7 +73,8 @@ class FailureCoordinator:
+         self.cpu_metadata = cpu_metadata if cpu_metadata is not None else {}
+         self.recovery_plan = None
+         self.manifest_materialize_ms=0.
+-        initialize_results(output, self.config)
++        if not getattr(args,'branch_root',None):
++            initialize_results(output, self.config)
+ 
+     @staticmethod
+     def public_snapshot(snapshot):
+@@ -188,7 +189,8 @@ class FailureCoordinator:
+                 self.connections[target].send(dict(action='resume'))
+             self.plan.update(resume_sent_s=time.perf_counter()-self.start,
+                              enqueue_acknowledgements=list(self.acks.values()))
+-            write_result(self.output/RESULT_FILES[1], self.plan)
++            if not getattr(self.args,'branch_trial',False):
++                write_result(self.output/RESULT_FILES[1], self.plan)
+         return True
+ 
+     def dispatch(self):
+@@ -539,6 +541,10 @@ def run_workers(args, requests, arrivals, output, capture=None, context=None, po
+             and args.backup_policy in PREFIX_BACKUP_POLICIES and args.replay_backup_mode == 'async'
+             and (not context.mode or context.inference_only)):
+         context = replace(context, source_pool_registered=ctx.Event())
++    coordinator,source_worker = FailureCoordinator,worker_main
++    if getattr(args,'branch_trial',False):
++        from .branch_trial import Trial, source_stub
++        coordinator,source_worker = Trial,source_stub
+     processes, connections, ready = [], [], []
+     failure=None
+     failed=False
+@@ -550,7 +556,12 @@ def run_workers(args, requests, arrivals, output, capture=None, context=None, po
+             local = copy.copy(args)
+             worker_context = replace(context, cpu_handle=pool.share() if pool else None)
+             local.per_instance_qps = args.instance_qps[worker]
+-            process = ctx.Process(target=worker_main, args=(
++            if getattr(args,'branch_trial',False):
++                for name in ('branch_source','branch_state','branch_delivered'):
++                    delattr(local,name)
++                if worker==0:
++                    worker_requests,worker_arrivals = [],[]
++            process = ctx.Process(target=source_worker if worker==0 else worker_main, args=(
+                 worker, gpu, local, worker_requests, worker_arrivals,
+                 str(output), child, worker_context), kwargs={'native_runner': native_runner} if native_runner else {})
+             # spawn 前就设置设备掩码，避免子进程早期导入看到其他 GPU。
+@@ -574,7 +585,7 @@ def run_workers(args, requests, arrivals, output, capture=None, context=None, po
+         validate_replicas(args, ready)
+         start = time.perf_counter()+2
+         if native_runner is None:
+-            failure = FailureCoordinator(args, connections, output, start, engines=ready,
++            failure = coordinator(args, connections, output, start, engines=ready,
+                 cpu_metadata=pool.metadata if pool is not None else None, context=context,
+                 stop_at_prefailure=stop_at_prefailure)
+         for connection in connections:
+diff --git a/scripts/branch_a.py b/scripts/branch_a.py
+new file mode 100644
+index 0000000..d856976
+--- /dev/null
++++ b/scripts/branch_a.py
+@@ -0,0 +1,344 @@
++#!/usr/bin/env python3
++"""Experiment A: capture one private scene, replay the twelve dynamic histories,
++then measure local, emulated, or physical two-host GPU recovery. See --help.
++"""
++import argparse
++import csv
++from concurrent.futures import ProcessPoolExecutor
++import importlib.metadata
++import itertools
++import json
++import math
++import os
++from pathlib import Path
++import shutil
++import sys
++import tempfile
++import time
++from types import SimpleNamespace
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0,str(ROOT))
++import experiments as e
++from failure_recovery import branch_replay as b
++from failure_recovery.branch_trial import prepare_pool
++from failure_recovery.cpu_kv import SharedKVPool
++from failure_recovery.engine import ReplayContext
++from failure_recovery.experiment import run_workers
++from scripts.corekv_screen import prepare
++from workload import load_probe_traces
++
++FILES = list(e.SOURCE_FILES)+['scripts/corekv_screen.py','scripts/branch_a.py',
++         'failure_recovery/branch_capture.py','failure_recovery/branch_replay.py','failure_recovery/branch_portable.py',
++         'failure_recovery/branch_trial.py','deployment/branch_link.py']
++BASE = 'e8ecf877aad34829b512853de93019c496ec1f0d'
++PATCH = 'cb0b171e1f9864ed400e6fcf099c8aefcabbe283b8b72fed16b00dc6c0e4ac0a'
++
++
++def code():
++    return {k:e.sha256(ROOT/k) for k in FILES}
++
++
++def table(path, rows):
++    tmp = path.with_suffix('.tmp')
++    with tmp.open('w',newline='') as f:
++        w = csv.DictWriter(f,fieldnames=rows[0].keys())
++        w.writeheader()
++        w.writerows(rows)
++    tmp.replace(path)
++
++
++def setup(opt, root, cfg=None):
++    if cfg is None:
++        dataset = opt.dataset
++        src = prepare(dataset,root)
++        bundle = b.read(src/'reference_bundle.json')
++        conf = bundle['config']
++        refs = bundle['references']
++        ref = refs[f'{opt.scene}/lmcache_on/{opt.scale}']
++        canonical = refs[f'{opt.scene}/canonical']
++        cfg = dict(dataset=dataset,scene=opt.scene,scale=opt.scale,background=opt.background,
++                   slots=e.budget_bytes(canonical,opt.scale)//ref['block_bytes'],ref=ref,
++                   conf=conf, gpus=opt.gpus,model=str(opt.model.resolve()))
++    conf,ref = cfg['conf'],cfg['ref']
++    kw = dict(conf['cli'])
++    kw.update(dataset=cfg['dataset'],pool_policy='retain-active',model=Path(cfg['model']),
++              seed=conf['seed'],background_qps=conf['background_qps'],source_qps=conf['source_qps'],
++              gpus=cfg['gpus'],skip_gpu_check=False,lmcache_backend='v1')
++    for k in ('source_trace','background_trace'):
++        rel = kw[k]
++        kw[k] = ROOT/rel
++        b.check(e.sha256(kw[k])==conf['data_hashes'][rel],f'Wrong input {rel}')
++    cli = SimpleNamespace(**kw)
++    actual = e.preflight(cli,['on'])
++    if 'versions' in cfg:
++        b.check({k:v for k,v in actual.items() if k!='gpus'}==cfg['versions'],'Changed GPU runtime')
++    cfg['versions'] = {k:v for k,v in actual.items() if k!='gpus'}
++    args = e.build_args(cli)
++    with tempfile.TemporaryDirectory() as td:
++        requests,arrivals = load_probe_traces(args,Path(td))
++    args.branch_root = str(root)
++    args.branch_background = cfg['background']
++    args.branch_trial = False
++    args.failure_time_s = ref['failure_s']
++    args.recovery_scheduler,args.recovery_order = 'kv-aware','group-ratio'
++    args.cpu_kv_backup_gb = args.cpu_kv_backup_bytes = 0
++    args.capture_actual_full,args.calibration_block_bytes = True,ref['block_bytes']
++    args.lmcache_cpu_bytes = (2*ref['gpu_blocks'][0]-cfg['slots'])*ref['block_bytes']
++    args.lmcache_source_log = str(root/'source.log')
++    args.lmcache_mp_port = None
++    args.startup_timeout = max(args.startup_timeout,1200.)
++    journal = root/'refs'/cfg['dataset']/ref['journal']
++    shas = [e.sha256(journal/f'worker_{w}.json') for w in range(4)]
++    b.check(shas==cfg.get('journals',shas),'Journal changed')
++    cfg['journals'] = shas
++    ctx = ReplayContext('replay',str(journal),inference_only=True,fault_only=True,
++        source_fault_progress=ref['progress'],decode_progress_tolerance=3,gpu_blocks=tuple(ref['gpu_blocks']))
++    return cfg,args,requests,arrivals,ctx
++
++
++def capture(opt,root):
++    b.check(len(opt.gpus)==4 and len(set(opt.gpus))==4 and min(opt.gpus)>=0,'Require four separate GPUs')
++    b.check(not root.exists() or not any(root.iterdir()),'Use a new capture directory')
++    root.mkdir(parents=True,exist_ok=True)
++    cfg,a,req,arr,ctx=setup(opt,root)
++    ref = cfg['ref']
++    pages = sum(ref['gpu_blocks']) if cfg['background']=='tape' else ref['gpu_blocks'][0]
++    minimum = pages*ref['block_bytes']+8*1024**3
++    b.check(shutil.disk_usage(root).free>=minimum, f'Short on private disk; estimate >= {minimum/2**30:.1f} GiB')
++    work = root/'recording'
++    work.mkdir()
++    for k in FILES:
++        dest = root/'source'/k
++        dest.parent.mkdir(parents=True,exist_ok=True)
++        shutil.copy2(ROOT/k,dest)
++    cfg.update(base=BASE,screen_patch=PATCH,files=code(),status='capturing',min_shared=a.kv_min_shared_tokens,split=a.kv_split_factor)
++    b.save(root/'status.json',cfg)
++    e.wait_for_gpus(a.gpus,False)
++    out=run_workers(a,req,arr,work,context=ctx,stop_at_prefailure=True)
++    engine=next(x for x in out['engines'] if x['worker']==0)
++    src=out['snapshots'][0]
++    snap=b.read(root/'worker0.json')['pages']
++    b.check(snap['seconds']>0 and src['prefailure_verified'] and src['running_ids'],'Invalid snapshot')
++    cfg.update(status='captured',source_engine=engine,
++        observed_d2h_gbs=snap['bytes']/snap['seconds']/1e9,
++        actual_progress=src.get('prefailure_progress'),cutoff=src['time_s'],
++        capture_hashes={k:e.sha256(root/k) for k in ['source.jsonl.gz','fault.json',
++                        *[f'worker{i}.json' for i in range(4)]]})
++    b.save(root/'status.json',cfg)
++    b.save(root/'capture.json',cfg)
++    print('Captured',len(src['running_ids']),'running. D2H calibration (GB/s)',cfg['observed_d2h_gbs'])
++
++
++def check_capture(root):
++    cfg=b.read(root/'capture.json')
++    b.check(cfg['status']=='captured' and cfg['files']==code(),'Capture/source drift')
++    for k,v in cfg['capture_hashes'].items():
++        b.check(e.sha256(root/k)==v,'Corrupted capture '+k)
++    return cfg
++
++
++def arm_id(m,p):
++    return m+'-'+p
++
++
++def solve(job):
++    root,out,m,p,rate,slots,size,cutoff,minimum,split = job
++    path = out/(arm_id(m,p)+'.json')
++    if not path.exists():
++        st=b.replay(root/'source.jsonl.gz',b.Replay(m,p,slots,size,rate,minimum,split),cutoff)
++        b.save(path,st)
++    return path.name
++
++
++def simulate(opt,root,cfg):
++    out = root/'plans'/opt.tag
++    out.mkdir(parents=True,exist_ok=True)
++    rate=opt.d2h_gbs if opt.d2h_gbs is not None else cfg['observed_d2h_gbs']
++    meta=dict(capture=e.sha256(root/'capture.json'),d2h_gbs=rate,
++              network_gbps=opt.gbps,history='all-steps/retain-active',
++              transfer='serial D2H batches; final clear-and-resend network round')
++    status=out/'config.json'
++    b.check(not status.exists() or b.read(status)==meta,'Changed parameters; choose a new --tag')
++    b.save(status,meta)
++    start=time.monotonic()
++    jobs=[(root,out,m,p,rate,cfg['slots'],cfg['ref']['block_bytes'],cfg['cutoff'],
++           cfg['min_shared'],cfg['split']) for m,p in itertools.product(b.MODES,b.POLICIES)]
++    with ProcessPoolExecutor(max_workers=opt.jobs) as pool:
++        for i,name in enumerate(pool.map(solve,jobs),1):
++            print(i,'/12',name,round(time.monotonic()-start,2),'s',flush=True)
++    checks=b.read(root/'fault.json')['checkpoints']
++    source=b.read(root/'worker0.json')['pages']
++    rows=[]
++    sets={}
++    blind={}
++    qhash,phash={},{}
++    for _,_,m,p,*_ in jobs:
++        st=b.read(out/(arm_id(m,p)+'.json'))
++        bound,slots=b.bind(st,checks,source['signature'],'screen')
++        b.check(set(slots)<=set(source['mapping']), 'Simulated page missing in source archive')
++        sets[m,p]=set(slots)
++        for kind,arrive in [('local',None),('emulated',b.deliveries(st,opt.gbps))]:
++            ass,_=b.assign(st,bound,arrive)
++            v=b.metrics(st,ass)
++            pos=v.pop('positions')
++            known=dict(zip(st['plan']['request_ids'],st['plan']['forecast_ready'],strict=True))
++            qhash[kind,m,p]=b.digest(pos)
++            phash[kind,m,p]=b.digest({rid:w for rid,(w,_) in pos.items()})
++            if m=='S0':
++                blind[kind,p]=pos
++            old=blind[kind,p]
++            same=[rid for rid,(w,rank) in pos.items() if known.get(rid) and old[rid][0]==w]
++            v.update(topology=kind,steps=st['steps'],ready_same_worker=len(same),
++                advanced=sum(pos[rid][1]<old[rid][1] for rid in same),queue_hash=b.digest(pos),
++                source_hash=b.digest(sorted(slots)),retired=st['counters'].get('retired',0))
++            for w,g in v.pop('per_gpu').items():
++                v.update({f'gpu{w}_{k}':value for k,value in g.items()})
++            rows.append(v)
++    for v in rows:
++        q,g=[sets[v['mode'],p] for p in b.POLICIES[1:]]
++        v['q_g_jaccard']=len(q & g)/len(q | g) if q or g else None
++    for kind in ('local','emulated'):
++        b.check(len({qhash[kind,'S0',p] for p in b.POLICIES})==1,'S0 queue depends on READY')
++        for p in b.POLICIES:
++            b.check(phash[kind,'S0',p]==phash[kind,'S2',p],'Placement leak')
++    b.check(all(sets[m,b.POLICIES[0]]==sets['S0',b.POLICIES[0]] for m in b.MODES),'FIFO leak')
++    table(out/'screen.csv',rows)
++    b.save(out/'complete.json',{arm_id(m,p):e.sha256(out/(arm_id(m,p)+'.json'))
++                              for m,p in itertools.product(b.MODES,b.POLICIES)})
++    print('CPU screen only. 12 histories, 24 topology cells. No measured TTFO.')
++
++
++def measure(opt,root,cfg):
++    plans=root/'plans'/opt.tag
++    meta=b.read(plans/'config.json')
++    b.check(meta['capture']==e.sha256(root/'capture.json'),'Wrong input capture')
++    shas=b.read(plans/'complete.json')
++    cfg,a,req,arr,ctx=setup(opt,root,cfg)
++    a.branch_trial=True
++    a.capture_actual_full=False
++    a.lmcache_cpu_bytes=0
++    a.branch_drain=opt.drain
++    a.kv_preregister_target_pool=True
++    a.cpu_kv_backup_bytes=cfg['slots']*cfg['ref']['block_bytes']
++    a.cpu_kv_backup_gb=a.cpu_kv_backup_bytes/1e9
++    a.latency_measurement='branch_first_resumed_output_v1'
++    raw=b.read(root/'worker0.json')['pages']
++    dest=root/'measurements'/opt.tag/('drain' if opt.drain else 'first')/opt.repeat
++    dest.mkdir(parents=True,exist_ok=True)
++    # Native survivor no-KV control is required even when eager hidden replay is on.
++    tests=[('native-control','S0',b.POLICIES[0])]
++    if cfg['background']=='tape':
++        tests.append(('tape-control','S0',b.POLICIES[0]))
++    tests+=list(itertools.product(opt.topologies,opt.modes,opt.policies))
++    for topology,m,p in tests:
++        control=topology.endswith('control')
++        label=topology if control else topology+'-'+arm_id(m,p)
++        out=dest/label
++        out.mkdir(exist_ok=True)
++        name=arm_id(m,p)
++        file=plans/(name+'.json')
++        b.check(e.sha256(file)==shas[name],'Plan changed')
++        signature=b.digest([shas[name],meta,topology,opt.peer if topology=='physical' else None,
++                            cfg['background'],opt.drain])
++        if (out/'verified.json').exists():
++            done=b.read(out/'verified.json')
++            b.check(done['signature']==signature,'Different experiment in same folder')
++            result=done['result']
++        else:
++            state=b.read(file)
++            a.branch_native_check=topology=='native-control'
++            a.ready_mode,a.backup_policy=m,p
++            a.branch_state=state
++            a.branch_source=b.read(root/'fault.json')
++            e.wait_for_gpus(a.gpus[1:],False)
++            start=time.perf_counter()
++            with SharedKVPool(0,a.cpu_kv_backup_bytes) as pool:
++                bound,slots=b.bind(state,a.branch_source['checkpoints'],raw['signature'],pool.epoch,control)
++                a.branch_source['checkpoints']=bound
++                a.branch_delivered,a.branch_link=prepare_pool(root,state,pool,slots,
++                    'local' if control else topology,meta['network_gbps'],opt.peer)
++                a.branch_link['phase']=topology
++                result=run_workers(a,req,arr,out,context=ctx,pool=pool)
++            result['checkpoint_effect']='positive-H2D' if result['h2d_tokens'] else 'no-H2D'
++            result['total_trial_wall_s']=time.perf_counter()-start
++            if not control and result['assigned_tokens'] and not result['h2d_tokens']:
++                raise RuntimeError('Selected KV but no physical H2D; inspect APC before accepting')
++            if control:
++                b.check(result['h2d_tokens']==0,'Nonempty no-KV control')
++            if topology!='native-control':
++                b.check(result['output_digest']==baseline,'Resumed outputs differ from native control')
++            b.save(out/'verified.json',dict(signature=signature,result=result))
++        if topology=='native-control':
++            baseline=result['output_digest']
++        b.check(result['output_digest']==baseline,'Output mismatch')
++        print(label,'queue ms',result['queue_to_output_mean_ms'],'dispatch ms',
++              result['dispatch_to_output_mean_ms'],'actual H2D',result['h2d_tokens'],flush=True)
++        rows=[]
++        for verified in sorted(dest.glob('*/verified.json')):
++            row=b.read(verified)['result']
++            rows.append(dict(case=verified.parent.name,**{k:v for k,v in row.items() if k not in ('arm','link')},
++                             link=row['link']['kind'],served_copies=row['link'].get('usable_copies'),
++                             transfer_window_s=row['link'].get('window_s')))
++        table(dest/'timings.csv',rows)
++
++
++def main():
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('command',choices=('capture','plan','run','all','export','portable'))
++    parser.add_argument('--out',type=Path,required=True,help='One new private directory per dataset/scene/scale')
++    parser.add_argument('--dataset',choices=('squality','loogle','toolagent'),default='squality')
++    parser.add_argument('--scale',choices=('0.2','0.5','0.8'),default='0.5')
++    parser.add_argument('--scene',type=int,choices=(1,2,3),default=1)
++    parser.add_argument('--gpus',type=int,nargs=4,default=[int(x) for x in os.getenv('GPUS','0 1 2 3').split()])
++    parser.add_argument('--model',type=Path,default=Path(os.getenv('MODEL','models/Qwen3-8B')))
++    parser.add_argument('--background',choices=('tape','native'),default='tape')
++    parser.add_argument('--jobs',type=int,default=4)
++    parser.add_argument('--d2h-gbs',type=float,help='Decimal GB/s; default from source snapshot DMA')
++    parser.add_argument('--gbps',type=float,default=200,help='Gb/s shared link for emulation only')
++    parser.add_argument('--tag',default='default')
++    parser.add_argument('--repeat',default='r1')
++    parser.add_argument('--modes',choices=b.MODES,nargs='+',default=b.MODES)
++    parser.add_argument('--policies',choices=b.POLICIES,nargs='+',default=b.POLICIES)
++    parser.add_argument('--topologies',choices=('local','emulated','physical'),nargs='+',default=['local','emulated'])
++    parser.add_argument('--peer',help='Trusted SSH alias for a second lab host, required for physical')
++    parser.add_argument('--drain',action='store_true',help='Run through completion and check full output hashes')
++    opt=parser.parse_args()
++    if 'physical' in opt.topologies and not opt.peer:
++        parser.error('Set --peer to the approved lab machine')
++    for value in (opt.tag,opt.repeat):
++        if value in ('','.','..') or Path(value).name!=value:
++            parser.error('Invalid output tag')
++    if opt.jobs<1 or not math.isfinite(opt.gbps) or opt.gbps<=0:
++        parser.error('Expected positive job count and link rate')
++    os.umask(0o077)
++    os.environ.update(VLLM_BATCH_INVARIANT='1',TOKENIZERS_PARALLELISM='false')
++    if os.getenv('PYTHONHASHSEED')!='0':
++        os.environ['PYTHONHASHSEED']='0'
++        os.execv(sys.executable,[sys.executable,*sys.argv])
++    root=opt.out.resolve()/'private'
++    if opt.command=='export':
++        from failure_recovery.branch_portable import export
++        export(root,root.parent/'portable',check_capture(root))
++        return
++    if opt.command=='portable':
++        base=root.parent/'portable'
++        cfg=b.read(base/'capture.json')
++        b.check(cfg['status']=='portable-cpu-only','Expected a CPU-only export')
++        simulate(opt,base,cfg)
++        return
++    if opt.command=='capture' or (opt.command=='all' and not (root/'capture.json').exists()):
++        capture(opt,root)
++    if opt.command!='capture':
++        cfg=check_capture(root)
++        if opt.command=='all':
++            b.check((cfg['dataset'],cfg['scene'],cfg['scale'],cfg['background'])==
++                    (opt.dataset,opt.scene,opt.scale,opt.background),'Capture mismatch')
++        if opt.command in ('plan','all'):
++            simulate(opt,root,cfg)
++        if opt.command in ('run','all'):
++            measure(opt,root,cfg)
++
++
++if __name__=='__main__':
++    main()
+diff --git a/tests/test_branch_a.py b/tests/test_branch_a.py
+new file mode 100644
+index 0000000..5b95e44
+--- /dev/null
++++ b/tests/test_branch_a.py
+@@ -0,0 +1,272 @@
++import gzip
++import json
++import sys
++from pathlib import Path
++from types import SimpleNamespace as Row
++import tempfile
++import unittest
++from unittest.mock import patch
++
++from deployment import branch_link as link
++from failure_recovery import branch_replay as b, branch_capture as capture
++from failure_recovery.branch_trial import prepare_pool, Trial
++from failure_recovery.cpu_kv import SharedKVPool
++from scripts import branch_a as cli
++
++P = b.POLICIES
++def step(i,t,live,new=None,remove=(),wait=()):
++    return dict(step=i,at=t,removed=list(remove),running=[x for x in live if x not in wait],
++                waiting=list(wait),new=[[rid,prompt,float(i)] for rid,prompt in (new or {}).items()],
++                state=[[rid,computed,tokens,keys] for rid,(computed,tokens,keys) in live.items()])
++
++
++def scenario():
++    # Oldest request fills the pool, completes, then a shared prefix competes
++    # with an earlier long private prefix. A late arrival sees the frozen plan.
++    p={'old':[7]*48,'first':[3]*48,'a':[1]*32+[2]*16,'b':[1]*32+[4]*16,'late':[6]*16,'extra':[9]*48,'other':[8]*48}
++    keys={'old':['v','w','x'],'first':['d','e','f'],'a':['s','t','a'],'b':['s','t','b'],'late':['l'],'extra':['i','j','k'],'other':['n','o','p']}
++    ev=[step(1,0.,{'old':(48,[5],keys['old'])},{'old':p['old']})]
++    for i in range(2,17):
++        ev.append(step(i,i/10,{'old':(48,[],[])}))
++    main=['first','a','b','extra','other']
++    ev.append(step(17,1.7,{r:(48,[5],keys[r]) for r in main},{k:p[k] for k in main},['old']))
++    for i in range(18,34):
++        ev.append(step(i,i/10,{r:(48,[],[]) for r in main}))
++    ev.append(step(34,3.4,{**{r:(48,[],[]) for r in main},'late':(16,[5],['l'])},{'late':p['late']}))
++    rows=[dict(request_id=k,prompt_token_ids=p[k],generated_token_ids=[5],
++               source_computed_tokens=len(p[k]),source_index=i,output_length=9)
++          for i,k in enumerate(main+['late'])]
++    return ev,rows
++
++
++def play(m='S3',p=P[2]):
++    ev,rows=scenario()
++    a=b.Replay(m,p,3,32,1)
++    for e in ev:
++        a.advance(e)
++    return a.freeze(3.5),rows
++
++
++class BranchTests(unittest.TestCase):
++    def test_pending_capacity_and_no_time_travel(self):
++        a=b.Replay('S3',P[0],1,100,.0000001)
++        a.advance(step(1,0,{'a':(16,[1],['k'])},{'a':[1]*16}))
++        a.advance(step(2,.5,{'b':(16,[1],['z'])},{'b':[2]*16},['a']))
++        self.assertEqual(a.freeze(.6)['refs'],{'b':[]})
++        self.assertEqual(a.index.entries,{'k':[0,False]})
++        a.advance(step(3,1.,{'b':(16,[],[])}))
++        self.assertEqual(a.index.generations[0],2)
++        self.assertEqual(a.freeze(1.99)['pending'],1)
++        self.assertEqual(a.freeze(2.)['refs'],{'b':['z']})
++        with self.assertRaises(ValueError):
++            a.advance(step(4,0,{}))
++
++    def test_preemption_wait_shared(self):
++        a=b.Replay('S1',P[1],2,64,1)
++        a.advance(step(1,0,{'a':(16,[4],['x'])},{'a':[1]*16}))
++        a.advance(step(2,1,{'a':(0,[],[]),'b':(16,[3],['x'])},{'b':[1]*16},wait=['a']))
++        a.advance(step(3,2,{'a':(16,[],[])},remove=['b']))
++        self.assertEqual(a.freeze(2)['refs'],{'a':['x']})
++        self.assertEqual(a.counters['submitted'],1)
++
++    def test_real_modes_live_history(self):
++        for m in b.MODES:
++            for p in P:
++                st,rows=play(m,p)
++                self.assertEqual(st['forecasts'],3)
++                self.assertEqual(st['counters']['retired'],3)
++                self.assertEqual(st['plan']['forecast_step'],33)
++                self.assertNotIn('late',st['plan']['request_ids'])
++                self.assertEqual(st['usable'],3)
++                self.assertGreater(sum(st['plan']['forecast_ready']),0)
++                bound,slots=b.bind(json.loads(json.dumps(st)),rows,'s','e')
++                self.assertEqual(len(slots),3)
++                local,_=b.assign(st,bound,None)
++                no_link,_=b.assign(st,bound,{})
++                self.assertEqual(b.metrics(st,local)['late'],1)
++                self.assertTrue(all(not r['cpu_kv']['blocks'] for q in no_link.values() for r in q))
++                self.assertGreater(b.metrics(st,local)['read_tokens'],0)
++        self.assertNotEqual(play('S0',P[0])[0]['refs'],play('S0',P[2])[0]['refs'])
++
++    def test_link_prefix_and_stale_target(self):
++        st,rows=play('S0',P[0])
++        bound,_=b.bind(st,rows,'sig','epoch')
++        w=next(w for w,q in st['plan']['queues'].items() if any(r['cohort_index']==0 for r in q))
++        delivered={(w,'d'):3.31,(w,'f'):3.39,(w,'e'):3.51,(w%3+1,'e'):3.35}
++        queues,_=b.assign(st,bound,delivered)
++        r=next(r for r in queues[w] if r['request_id']=='first')
++        self.assertEqual(len(r['cpu_kv']['blocks']),1)
++        self.assertEqual(r['estimated_prefill_tokens'],33)
++        self.assertEqual(b.deliveries(st,1e-9),{})
++        self.assertTrue(b.deliveries(st,200))
++        with self.assertRaises(ValueError):
++            b.bind(st,rows[:-1],'s','e')
++
++    def test_source_trace_capture(self):
++        q=Row(request_id='1',num_tokens=17,num_computed_tokens=16,prompt_token_ids=[2]*16,
++              output_token_ids=[4],block_hashes=[b'a'])
++        scheduler=Row(requests={'1':q},running=[q],waiting=[],skipped_waiting=[])
++        r=Row(scheduler=scheduler,internal_ids={'1':'a'},normal={'a':dict(arrival_s=0)})
++        with tempfile.TemporaryDirectory() as td:
++            path=Path(td)/'events.gz'
++            f=capture.Recorder(path)
++            with patch.dict(sys.modules,{'vllm.v1.core.kv_cache_utils':Row(
++                    make_block_hash_with_group_id=lambda k,g:k)}):
++                f.step(r,0.)
++                q.output_token_ids.append(5)
++                q.num_tokens,q.num_computed_tokens=18,17
++                f.step(r,1.)
++            f.out.close()
++            state=b.replay(path,b.Replay('S3',P[1],1,1,1),1.01)
++            self.assertEqual(state['refs'],{'a':['61']})
++            self.assertEqual(state['progress'],[['a',17,2]])
++
++    def test_local_staging_and_corruption(self):
++        import hashlib
++        import os
++        with tempfile.TemporaryDirectory() as tmp, SharedKVPool(0,6) as pool:
++            path=Path(tmp)
++            blocks=[b'abc',b'def']
++            (path/'kv0.bin').write_bytes(b''.join(blocks))
++            b.save(path/'worker0.json',dict(pages=dict(mapping={'x':3,'y':2},block_bytes=3,
++                     sums=[hashlib.sha256(x).hexdigest() for x in blocks])))
++            st=dict(block_bytes=3,slots=2)
++            prepare_pool(path,st,pool,{'y':0,'x':1},'local',200,None)
++            self.assertEqual(os.pread(pool.fd,6,0),b'defabc')
++            (path/'kv0.bin').write_bytes(b'abcXXX')
++            with self.assertRaises(ValueError):
++                prepare_pool(path,st,pool,{'y':0},'local',200,None)
++
++    def test_subprocess_transfer_not_a_real_host(self):
++        st=dict(block_bytes=1024,cutoff=.25,wire=dict(start=0.,
++                 ready={'a':0.,'x':.01,'b':1.},transfers=[[1,'a'],[2,'a'],[3,'x'],[1,'b']]))
++        data={}
++        cmd=[sys.executable,'-u','-c',link.SENDER]
++        got,stats=link.transmit(cmd,st,{'a':0,'b':1},lambda key:key.encode()*1024,
++            data.__setitem__,loopback_test=True)
++        self.assertEqual(set(got),{(1,'a'),(2,'a')})
++        self.assertEqual(data,{0:b'a'*1024})
++        self.assertEqual(stats['padding_on_time'],1)
++        with self.assertRaises(ValueError):
++            link.transmit(cmd,st,{},lambda k:None,lambda s,d:None)
++        with self.assertRaises(ValueError):
++            link.peer_command('-unsafe')
++
++    def test_screen_all_modes_resume(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root=Path(tmp)
++            ev,rows=scenario()
++            with gzip.open(root/'source.jsonl.gz','wt') as f:
++                for x in ev:
++                    f.write(json.dumps(x)+'\n')
++            b.save(root/'fault.json',dict(checkpoints=rows))
++            b.save(root/'worker0.json',dict(pages=dict(signature='t',mapping=dict.fromkeys('abdefstlijknop'))))
++            cfg=dict(slots=3,ref=dict(block_bytes=32),cutoff=3.5,min_shared=16,split=1.2)
++            b.save(root/'capture.json',cfg)
++            opt=Row(d2h_gbs=1,gbps=200,tag='pair',jobs=2)
++            cli.simulate(opt,root,cfg)
++            path=root/'plans/pair/screen.csv'
++            self.assertEqual(len(path.read_text().splitlines()),25)
++            old=path.read_bytes()
++            cli.simulate(opt,root,cfg)
++            self.assertEqual(old,path.read_bytes())
++            opt.gbps=10
++            with self.assertRaises(ValueError):
++                cli.simulate(opt,root,cfg)
++
++    def test_anonymized_parity_and_order(self):
++        from failure_recovery.branch_portable import export,ranks
++        from failure_recovery.scheduling import _scan_common_length
++        trial={'a':[44,63],'b':[44,61,100],'c':[44,61,100],'d':[44],'e':[45]}
++        masked=ranks(trial)
++        for x in trial:
++            for y in trial:
++                self.assertEqual(trial[x]<trial[y],masked[x]<masked[y])
++                self.assertEqual(_scan_common_length(trial[x],trial[y]),
++                                 _scan_common_length(masked[x],masked[y]))
++        with tempfile.TemporaryDirectory() as td:
++            root=Path(td)
++            ev,rows=scenario()
++            with gzip.open(root/'source.jsonl.gz','wt') as f:
++                for event in ev:
++                    f.write(json.dumps(event)+'\n')
++            b.save(root/'fault.json',dict(checkpoints=rows))
++            b.save(root/'worker0.json',dict(pages=dict(mapping=dict.fromkeys('abdefstlijknop'))))
++            cfg=dict(dataset='squality',scene=1,scale='0.5',observed_d2h_gbs=1,
++                     slots=3,ref=dict(block_bytes=32),cutoff=3.5,min_shared=16,split=1.2)
++            out=root/'portable'
++            export(root,out,cfg)
++            sanitized=b.read(out/'fault.json')['checkpoints']
++            self.assertNotIn('first',json.dumps(sanitized))
++            for m in b.MODES:
++                for p in P:
++                    st=b.replay(out/'source.jsonl.gz',b.Replay(m,p,3,32,1),3.5)
++                    orig,_=play(m,p)
++                    for rate in (None,200):
++                        def result(state,data):
++                            bound,_=b.bind(state,data,'sig','epoch')
++                            ass,_=b.assign(state,bound,b.deliveries(state,rate) if rate else None)
++                            ret=b.metrics(state,ass)
++                            ret.pop('positions')
++                            return ret
++                        self.assertEqual(result(st,sanitized),result(orig,rows))
++
++    def test_last_transfer_between_last_step_and_fault(self):
++        arm=b.Replay('S3',P[0],1,100,.000001)
++        arm.advance(step(1,0,{'a':(16,[1],['k'])},{'a':[3]*16}))
++        st=arm.freeze(.2)
++        self.assertAlmostEqual(st['wire']['ready']['k'],.1)
++        self.assertTrue(b.deliveries(st,1))
++
++    def test_coordinator_metrics_do_not_mix_timestamps(self):
++        from failure_recovery.branch_trial import Trial
++        state,rows=play()
++        bound,_=b.bind(state,rows,'s','e')
++        ass,_=b.assign(state,bound,None)
++        data=object.__new__(Trial)
++        data.args=Row(branch_state=state,branch_delivered=None,calibration_block_bytes=32,
++                      branch_drain=False,branch_background='native',branch_native_check=False,
++                      branch_link=dict(kind='local'))
++        data.assignments=ass
++        data.plan={'dispatch_ms':1}
++        data.acks=dict.fromkeys(b.WORKERS)
++        data.results={0:{}}
++        for w,q in ass.items():
++            data.results[w]=dict(recovery=[dict(original_request_id=r['request_id'],target_worker=w,
++                first_new_token_id=8,cpu_loaded_tokens=len(r['cpu_kv']['blocks'])*16,
++                cpu_load_bytes=len(r['cpu_kv']['blocks'])*32,first_s=2.,enqueued_s=1.75,
++                ttfo_ms=500.,prefill_to_first_tokens=9) for r in q])
++        with tempfile.TemporaryDirectory() as td:
++            data.output=Path(td)
++            result=data.finalize()
++            self.assertEqual(result['queue_to_output_mean_ms'],250.)
++            self.assertEqual(result['dispatch_to_output_mean_ms'],500.)
++            data.args.branch_delivered={}
++            with self.assertRaises(ValueError):
++                data.finalize()
++
++    def test_dispatch_and_resume_barrier(self):
++        class Pipe:
++            def __init__(self):
++                self.messages=[]
++            def send(self,message):
++                self.messages.append(message)
++        state,rows=play()
++        bound,_=b.bind(state,rows,'s','e')
++        args=Row(branch_trial=True,branch_source=dict(time_s=1.,checkpoints=bound,
++                 waiting_requests=[],future_requests=[]),branch_state=state,branch_delivered={},
++                 instances=4,kv_load_policy='demand',kv_restore_mode='serial',cpu_kv_backup_gb=.1)
++        pipes=[Pipe() for _ in range(4)]
++        with tempfile.TemporaryDirectory() as td:
++            coordinator=Trial(args,pipes,Path(td),0)
++            for i in [0,3,1,2]:
++                coordinator.handle(dict(kind='pre_failure',worker=i,prefailure_verified=True,time_s=1.))
++            for w in b.WORKERS:
++                cmd=pipes[w].messages[0]
++                self.assertEqual(cmd['action'],'recover')
++                self.assertFalse(any(r['cpu_kv']['slots'] for r in cmd['checkpoints']))
++                ids=[r['recovery_id'] for r in cmd['checkpoints']]
++                coordinator.handle(dict(kind='recovery_enqueued',worker=w,recovery_ids=ids,
++                    admitted_recovery_ids=ids,running_recovery_ids=[],queue_ids={'waiting':ids},
++                    kv_restore_mode='serial',restore_protocol='on-demand',preload_complete=False))
++            self.assertEqual([pipes[w].messages[-1]['action'] for w in range(4)],['fail']+['resume']*3)
