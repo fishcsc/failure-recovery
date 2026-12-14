@@ -1,0 +1,889 @@
+diff --git a/deployment/group_append_local.py b/deployment/group_append_local.py
+index 635bcb0..32f0f6a 100644
+--- a/deployment/group_append_local.py
++++ b/deployment/group_append_local.py
+@@ -6,6 +6,17 @@ from deployment.remote_recovery_placement import place_remote_additions
+ from failure_recovery import scheduling
+ 
+ 
++def append_ablation(restore, plan, checkpoints, config):
++    """Append to frozen queues by the same rule for every backup policy in A."""
++    if config.get('ready_mode') is None:
++        raise ValueError('Missing READY mode')
++    scheduling.ready_visibility(config['ready_mode'])
++    if plan is None:
++        plan = dict(schema_version=1, config=config, request_ids=[],
++                    queues={w: [] for w in config['survivors']})
++    return append_local_groups(restore, plan, checkpoints, 'replan', config, fast=True)
++
++
+ def append_local_groups(restore, plan, checkpoints, placement_policy, config, *, fast=False,
+                         ready_by_worker=None):
+     if plan is None:
+@@ -38,8 +49,13 @@ def append_local_groups(restore, plan, checkpoints, placement_policy, config, *,
+             ready = {row['request_id']: scheduling._available_prefix_tokens(row, mode)[0]
+                      for row in checkpoints}
+             ready_by_worker = dict.fromkeys(survivors, ready)
++        # Late jobs are appended in source order. Hide READY from BOTH the fixed
++        # queue load and late candidate scores when placement cannot read it.
++        scores = ready_by_worker
++        if not scheduling.ready_visibility(config.get('ready_mode'))[0]:
++            scores = {w: dict.fromkeys(ready_by_worker[w], 0) for w in survivors}
+         placed, decisions = place_remote_additions(candidates, plan, checkpoints,
+-                                                     ready_by_worker, fast=fast)
++                                                     scores, fast=fast)
+         with scheduling.cache_prefix_comparisons():
+             tokens = {row['request_id']: scheduling._input_tokens(row, mode) for row in checkpoints}
+             scheduling._index_prefixes(tokens.values())
+diff --git a/experiments.py b/experiments.py
+index ddb1c80..59896dc 100644
+--- a/experiments.py
++++ b/experiments.py
+@@ -254,6 +254,8 @@ def build_args(cli):
+     args.source_submission_order = True
+     args.trace_shuffle_seed = getattr(cli, 'trace_shuffle_seed', None)
+     args.source_eos = getattr(cli, 'source_eos', False)
++    args.ready_mode = getattr(cli, 'ready_mode', None)
++    args.fault_replan = getattr(cli, 'fault_replan', False)
+     args.cpu_kv_backup_bytes = 0
+     return args
+ 
+@@ -264,6 +266,9 @@ def write_reports(out, state):
+     topology = f'共享出口 {network:g} Gbps 仿真' if network else '源端 CPU 备份'
+     if config.get('cli', {}).get('lmcache_backend') == 'mp-lazy':
+         topology += '，LMCache MP lazy offloading（EVICTION_AWARE，0 s）'
++    if config.get('cli', {}).get('ready_mode'):
++        topology += '，READY 消融 ' + config['cli']['ready_mode']
++        topology += '，故障时整批重排' if config['cli'].get('fault_replan') else '，使用已发布计划并补入新请求'
+     head = (f"{config['dataset']} / {config['experiment']}，GPU {config['gpus']}，"
+             f"源 {config['source_qps']} QPS，背景每卡 {config['background_qps']} QPS，{topology}。\n\n"
+             f"状态：**{state['status']}**；恢复完成 {len(state['results'])}/{state['planned']}；"
+@@ -329,6 +334,8 @@ def run_matrix(cli, args, requests, arrivals, modes):
+     out, private = cli.output, cli.output/'private'
+     cases = case_matrix(cli.experiment, modes, cli.kv_only,
+                         getattr(cli, 'backup_policies', None), getattr(cli, 'backup_scales', None))
++    if getattr(cli, 'ready_mode', None):
++        cases = [case for case in cases if case[-1] != '0']
+     model = json.loads((cli.model/'config.json').read_text())
+     text = model.get('text_config') or model
+     block_bytes = 16*2*2*text['num_hidden_layers']*text['num_key_value_heads']*text.get(
+@@ -414,7 +421,8 @@ def run_matrix(cli, args, requests, arrivals, modes):
+     if cli.dry_run:
+         state.update(status='矩阵与输入预检通过；未启动 GPU')
+         publish()
+-        print(f'DRY RUN: {cli.scenes} scenes × {len(cases)} = {state["planned"]} recovery cases', flush=True)
++        count = len(cli.scene) if getattr(cli, 'scene', None) else cli.scenes
++        print(f'DRY RUN: {count} selected scenes × {len(cases)} = {count*len(cases)} recovery cases', flush=True)
+         return
+     rng = random.Random(cli.seed)
+     targets = [args.warmup+rng.uniform(*args.failure_delay) for _ in range(cli.scenes)]
+@@ -493,7 +501,10 @@ def run_matrix(cli, args, requests, arrivals, modes):
+                     ttfo_ms=[r['ttfo_ms'] for r in rows],
+                     prefill_by_gpu={gpu: sum(r.get('prefill_to_first_tokens', 0) or 0 for r in rows
+                                             if r['target_gpu'] == gpu) for gpu in cli.gpus[1:]})
+-                save(private/key/'result.json', dict(result, requests=rows, plan=capture['plan']))
++                detail = dict(result, requests=rows, plan=capture['plan'])
++                if getattr(cli, 'ready_mode', None):
++                    detail['ready_block_keys'] = capture['ready_block_keys']
++                save(private/key/'result.json', detail)
+                 return result
+ 
+             attempt('results', key, recover)
+@@ -544,11 +555,15 @@ def main(argv=None):
+     parser.add_argument('--max-num-seqs', type=int, default=256)
+     parser.add_argument('--gpu-util', type=float, default=.90)
+     parser.add_argument('--pool-policy', choices=('retain-active', 'reselect'), default='retain-active')
++    parser.add_argument('--fault-replan', action='store_true',
++                        help='Local S3 only. Rebuild all queues at interruption using actual CPU prefixes.')
++    parser.add_argument('--ready-mode', choices=('S0', 'S1', 'S2', 'S3'),
++                        help='Experiment A: neither, placement, ordering, both. Implies --kv-only. No 0%% row.')
+     parser.add_argument('--kv-only', action='store_true', help='实验2仅跑 kv-aware/group-ratio')
+     parser.add_argument('--backup-policies', nargs='+', choices=BACKUPS,
+-                        help='仅实验2/smoke：选择备份策略；零备份基线始终保留')
++                        help='仅实验2/smoke：选择备份策略；实验 A 以外保留零预算基线')
+     parser.add_argument('--backup-scales', nargs='+', choices=PAPER_SCALES,
+-                        help='仅实验2/smoke：选择正预算档位；零备份基线始终保留')
++                        help='仅实验2/smoke：选择正预算档位；实验 A 以外保留零预算基线')
+     parser.add_argument('--network-gbps', type=float,
+                         help='Emulate a shared source egress for destination KV delivery during fault replays')
+     reuse = parser.add_mutually_exclusive_group()
+@@ -560,6 +575,20 @@ def main(argv=None):
+     parser.add_argument('--no-wait', action='store_true', help='GPU被占用时记录本项失败并继续，不等待')
+     parser.add_argument('--frozen', action='store_true', help=argparse.SUPPRESS)
+     cli = parser.parse_args(argv)
++    if cli.fault_replan and cli.ready_mode != 'S3':
++        parser.error('--fault-replan requires --ready-mode S3')
++    if cli.ready_mode:
++        if (cli.experiment != 'experiment2' or cli.lmcache not in ('on', 'default')
++                or cli.lmcache_backend != 'v1' or cli.network_gbps is not None
++                or cli.pool_policy != 'retain-active' or cli.reuse_from):
++            parser.error('Experiment A requires local V1 experiment2 with retain-active and no timing reuse')
++        cli.kv_only = True
++        policies = ['request-fifo', 'recovery-queue-fifo', 'group-prefix-priority']
++        scales = ['0.2', '0.5', '0.8']
++        cli.backup_policies = cli.backup_policies or policies
++        cli.backup_scales = cli.backup_scales or scales
++        if set(cli.backup_policies)-set(policies) or set(cli.backup_scales)-set(scales):
++            parser.error('Unsupported policy or scale in Experiment A')
+     if cli.backup_policies is not None or cli.backup_scales is not None:
+         if cli.experiment not in ('experiment2', 'smoke'):
+             parser.error('--backup-policies/--backup-scales only apply to experiment2/smoke')
+diff --git a/failure_recovery/cpu_kv.py b/failure_recovery/cpu_kv.py
+index d6073b7..e28e331 100644
+--- a/failure_recovery/cpu_kv.py
++++ b/failure_recovery/cpu_kv.py
+@@ -419,7 +419,7 @@ def select_group_candidate_rows(candidate_rows, capacity, request_order, groups,
+ def predict_backup_queues(requests, survivors, min_shared_tokens=16, split_factor=1.2,
+                           mode='resume', return_plan=False, strategy='kv-aware',
+                           order='group-ratio', source_arrival_times=None, ready_prefix_tokens=None,
+-                          fixed_targets=None):
++                          fixed_targets=None, ready_mode=None):
+     """用当前 running 的输入和已输出 token 模拟配置中的恢复调度。
+ 
+     返回跨目标按队列位置轮转的请求顺序和前缀组；return_plan 额外返回可复用计划。
+@@ -436,7 +436,7 @@ def predict_backup_queues(requests, survivors, min_shared_tokens=16, split_facto
+         for checkpoint in checkpoints:
+             checkpoint['source_arrival_s'] = source_arrival_times[checkpoint['request_id']]
+     config = recovery_plan_config(survivors, strategy, mode, min_shared_tokens, split_factor,
+-                                  order, source_arrival_times is not None)
++                                  order, source_arrival_times is not None, ready_mode=ready_mode)
+     with cache_prefix_comparisons():
+         queues = build_recovery_queues(checkpoints, **config, fixed_targets=fixed_targets)
+         groups = {}
+@@ -445,6 +445,10 @@ def predict_backup_queues(requests, survivors, min_shared_tokens=16, split_facto
+             for rid, group in target_prefix_groups(rows, mode, min_shared_tokens).items():
+                 groups.setdefault(group, []).append(rid)
+         plan = make_recovery_plan(checkpoints, queues, **config) if return_plan else None
++        if plan is not None and ready_mode is not None:
++            # Keep aligned with cohort_index when source IDs are translated at publication.
++            plan['forecast_ready'] = [(ready_prefix_tokens or {}).get(rid, 0)
++                                      for rid in plan['request_ids']]
+         if plan is not None and fixed_targets is not None:
+             plan['placement_policy'] = 'fixed-prefix'
+             plan['fixed_targets'] = dict(fixed_targets)
+diff --git a/failure_recovery/engine.py b/failure_recovery/engine.py
+index cac5266..e7a2b15 100644
+--- a/failure_recovery/engine.py
++++ b/failure_recovery/engine.py
+@@ -672,7 +672,8 @@ class FailureRunner:
+                         queue_config=dict(survivors=list(range(1,self.args.instances)),
+                             min_shared_tokens=self.args.kv_min_shared_tokens,split_factor=self.args.kv_split_factor,
+                             mode=self.args.recovery_mode, strategy=self.args.recovery_scheduler,
+-                            order=self.args.recovery_order, source_arrival_times=self.backup_arrivals)
++                            order=self.args.recovery_order, source_arrival_times=self.backup_arrivals,
++                            ready_mode=getattr(self.args, 'ready_mode', None))
+                         if self.args.instances>1 else None, **backup_options)
+                     self.cpu_backup.publish_invalidations=self.publish_cpu_updates
+             while True:
+diff --git a/failure_recovery/experiment.py b/failure_recovery/experiment.py
+index 686a33e..f9c2cea 100644
+--- a/failure_recovery/experiment.py
++++ b/failure_recovery/experiment.py
+@@ -14,7 +14,7 @@ from pathlib import Path
+ import tempfile
+ import time
+ 
+-from deployment.group_append_local import append_local_groups
++from deployment.group_append_local import append_ablation, append_local_groups
+ from deployment.backup_network import remote_prefix_credits, mask_assignments
+ from deployment.remote_recovery_placement import estimate_work
+ from workload import worker_workload, validate_replicas
+@@ -26,7 +26,7 @@ from .report import (FAILURE_REPORT_FILES as RESULT_FILES,
+     write_failure_report as write_result, write_failure_comparison,
+     initialize_results, compact_record, metric_summary, observation_summary,
+     _failure_number, percentile)
+-from .scheduling import (build_recovery_queues, forwarding_assignment,
++from .scheduling import (_available_prefix_tokens, build_recovery_queues, forwarding_assignment,
+                         recovery_plan_config,reuse_recovery_plan,restore_completed_recovery_plan)
+ 
+ 
+@@ -46,7 +46,7 @@ def experiment_config(args, engines=()):
+             'warmup', 'window', 'max_duration', 'recovery_drain', 'recovery_mode', 'require_stable_before_failure', 'failure_when_busy',
+             'recovery_cache_policy', 'recovery_scheduler', 'recovery_execution', 'recovery_order', 'comparison_orders', 'comparison_cases', 'comparison_repeats', 'kv_min_shared_tokens', 'kv_split_factor',
+             'seed', 'failure_time_s', 'failure_delay', 'comparison_failure_times_s', 'latency_measurement',
+-            'source_submission_order', 'trace_workloads')
++            'source_submission_order', 'trace_workloads', 'ready_mode', 'fault_replan')
+     return dict({k:getattr(args,k) for k in keys if hasattr(args,k)},
+                 backup_pool_definition='source_shared_cpu_hash',
+                 batch_invariant=os.environ.get('VLLM_BATCH_INVARIANT','0')=='1',
+@@ -236,13 +236,17 @@ class FailureCoordinator:
+         schedule_started=time.perf_counter()
+         config=recovery_plan_config(list(range(1,self.args.instances)),self.args.recovery_scheduler,
+             self.args.recovery_mode,self.args.kv_min_shared_tokens,self.args.kv_split_factor,
+-            self.args.recovery_order,getattr(self.args,'source_submission_order',False))
++            self.args.recovery_order,getattr(self.args,'source_submission_order',False),
++            ready_mode=getattr(self.args, 'ready_mode', None))
+         placement_policy = getattr(self.args, 'backup_placement_policy', 'replan')
+         network_rate = getattr(self.args, 'network_gbps', None)
+         network_stats = None
+         remote_ready = None
+         completed_plan=None
+         append_details = None
++        full_replan = getattr(self.args, 'fault_replan', False)
++        if full_replan and (config.get('ready_mode') != 'S3' or not getattr(self.args, 'cpu_kv_backup_gb', 0)):
++            raise ValueError('Fault-time replanning requires the local S3 experiment and a positive budget')
+         if getattr(self.args,'cpu_kv_backup_gb',0):
+             # 冻结目录自带已完成保护的计划；不能采用后台尚未完成的新预测版本。
+             completed_plan=source.get('cpu_recovery_plan',self.recovery_plan)
+@@ -250,7 +254,16 @@ class FailureCoordinator:
+                 network_stats, deliveries = source.pop('_backup_network')
+                 cutoff = source['stopped_monotonic_s']
+                 remote_ready = remote_prefix_credits(checkpoints, config, deliveries, cutoff)
+-            if (completed_plan is not None and getattr(self.args, 'backup_policy', None) == 'group-prefix-priority'
++            if config.get('ready_mode') is not None:
++                if network_rate is not None or placement_policy != 'replan':
++                    raise ValueError('Experiment A requires local CPU KV and replan')
++                if full_replan:
++                    # The frozen source manifests are unchanged. Charge the entire solve to recovery.
++                    self.assignments = build_recovery_queues(checkpoints, **config)
++                else:
++                    self.assignments, append_details = append_ablation(
++                        restore_completed_recovery_plan, completed_plan, checkpoints, config)
++            elif (completed_plan is not None and getattr(self.args, 'backup_policy', None) == 'group-prefix-priority'
+                     and placement_policy == 'replan'):
+                 self.assignments, append_details = append_local_groups(
+                     restore_completed_recovery_plan, completed_plan, checkpoints, placement_policy, config,
+@@ -268,7 +281,7 @@ class FailureCoordinator:
+                 for rows in self.assignments.values():
+                     for row in rows:
+                         row['estimated_prefill_tokens'] = work[row['request_id']]
+-            plan_reused=completed_plan is not None
++            plan_reused=completed_plan is not None and not full_replan
+         else:
+             self.assignments=reuse_recovery_plan(self.recovery_plan,checkpoints,**config)
+             plan_reused=self.assignments is not None
+@@ -290,7 +303,8 @@ class FailureCoordinator:
+         self.plan = dict(status='scheduled', failed_worker=0, failed_gpu=self.args.gpus[0],
+             recovery_plan_reused=plan_reused,recovery_scheduling_ms=scheduling_ms,
+             recovery_plan_version=(completed_plan or self.recovery_plan)['version'] if plan_reused else None,
+-            recovery_plan_locked=bool(getattr(self.args,'cpu_kv_backup_gb',0)),
++            recovery_plan_locked=bool(getattr(self.args,'cpu_kv_backup_gb',0)) and not full_replan,
++            ready_mode=config.get('ready_mode'), backup_policy=getattr(self.args, 'backup_policy', None),
+             recovery_append_policy=('prefix-then-load' if placement_policy=='fixed-prefix'
+                 else 'equal' if self.args.recovery_scheduler=='equal' else 'prefill-balanced'),
+             recovery_placement_policy=placement_policy,
+@@ -342,8 +356,21 @@ class FailureCoordinator:
+                 source_generated_tokens=r.get('source_generated_tokens', 0),
+                 input_length=r['input_length'], output_length=r['output_length'])
+                 for w, items in self.forwarding.items() for r in items])
++        if config.get('ready_mode'):
++            frozen = completed_plan or {}
++            self.plan.update(fault_replan=full_replan, forecast_version=frozen.get('version'))
++            if full_replan:
++                self.plan['recovery_append_policy'] = 'none-full-replan'
++            forecast = dict(zip(frozen.get('request_ids', ()), frozen.get('forecast_ready', ())))
++            cpu = {r['request_id']: _available_prefix_tokens(r,config['mode'])[0] for r in checkpoints}
++            for row in self.plan['assignment']:
++                rid = row['original_request_id']
++                row.update(forecast_ready_tokens=forecast.get(rid), fault_ready_tokens=cpu[rid],
++                           outside_forecast=rid not in forecast,
++                           appended=not full_replan and rid not in forecast)
+         if append_details is not None:
+-            self.plan.update(recovery_append_policy='group-aware',
++            self.plan.update(recovery_append_policy=('local-group-source-tail' if config.get('ready_mode')
++                                                      else 'group-aware'),
+                              recovery_append=dict(implementation='fast', **append_details))
+         if network_stats is not None:
+             self.plan['network_backup'] = network_stats
+@@ -593,6 +620,11 @@ def run_workers(args, requests, arrivals, output, capture=None, context=None, po
+         summary = failure.finalize()
+         if capture is not None:
+             capture.update(before=failure.before_report,plan=failure.plan,after=failure.after_report)
++            if getattr(args, 'ready_mode', None):
++                # Outside the measurement interval. Never compare process-local slot IDs.
++                capture['ready_block_keys'] = sorted({b['block_key']
++                    for r in failure.snapshots[0]['checkpoints']
++                    for b in (r.get('cpu_kv') or {}).get('blocks', ())})
+             if getattr(args, 'measure_prefailure_wall', False):
+                 capture['wall_latencies'] = [dict(gpu=args.gpus[w], records=state['wall_latencies'])
+                                              for w, state in sorted(failure.snapshots.items())]
+diff --git a/failure_recovery/report.py b/failure_recovery/report.py
+index 95186d7..ea2fa3e 100644
+--- a/failure_recovery/report.py
++++ b/failure_recovery/report.py
+@@ -303,7 +303,11 @@ def failure_markdown(name, data):
+         if 'recovery_plan_reused' in data:
+             method = (f"复用故障前预测计划（版本 {data['recovery_plan_version']}）"
+                       if data['recovery_plan_reused'] else '故障时计算恢复计划')
+-            if data.get('recovery_plan_backup_step') is not None:
++            if data.get('fault_replan'):
++                method='使用故障时可读的 CPU 前缀对所有中断请求重新分卡和排序'
++            elif data.get('recovery_append_policy') == 'local-group-source-tail' and not data['recovery_plan_reused']:
++                method='无已发布计划，所有请求走分组追加'
++            elif data.get('recovery_plan_backup_step') is not None:
+                 method=(f"沿用已完成备份 Step {data['recovery_plan_backup_step']} 的计划"
+                         f"（预测于 Step {data['recovery_plan_forecast_step']}）")
+             elif data.get('recovery_plan_locked') and not data['recovery_plan_reused']:
+@@ -314,7 +318,11 @@ def failure_markdown(name, data):
+                          '尚无完成的备份计划，故障请求按完整输入长度 balanced 分配'))
+             parts.append(f"计划来源：{method}；故障时校验/计算耗时："
+                          f"{number(data['recovery_scheduling_ms'])} ms。")
+-            if data.get('recovery_new_requests'):
++            if data.get('recovery_new_requests') and data.get('fault_replan'):
++                parts.append(f"预测以外的 {data['recovery_new_requests']} 个请求一同重排。")
++            elif data.get('recovery_new_requests') and data.get('recovery_append_policy') == 'local-group-source-tail':
++                parts.append(f"预测以外的 {data['recovery_new_requests']} 个请求按相同分组规则追加。")
++            elif data.get('recovery_new_requests'):
+                 rule=(('按共享前缀成组，比较扣除目标端已送达前缀后的预计补算负载，必要时拆分'
+                        if network is not None else
+                        '按共享前缀成组，比较扣除 READY CPU 前缀后的预计补算负载，必要时拆分')
+diff --git a/failure_recovery/scheduling.py b/failure_recovery/scheduling.py
+index 9cd76db..e779928 100644
+--- a/failure_recovery/scheduling.py
++++ b/failure_recovery/scheduling.py
+@@ -287,7 +287,8 @@ def _split_group(group):
+     return [group[:middle],group[middle:]]
+ 
+ 
+-def assign_kv_aware(checkpoints, survivors, mode='restart', min_shared_tokens=16, split_factor=1.2):
++def assign_kv_aware(checkpoints, survivors, mode='restart', min_shared_tokens=16, split_factor=1.2,
++                    *, use_ready=True):
+     """按真实 token 前缀分组，扣除 READY CPU 与组内共享后按剩余计算量均衡。
+ 
+     输入为检查点及幸存 worker，返回 worker → 请求列表。过重的多成员组继续拆分；
+@@ -300,7 +301,7 @@ def assign_kv_aware(checkpoints, survivors, mode='restart', min_shared_tokens=16
+         raise ValueError('split_factor must be finite and at least 1')
+     rows, assigned = _prepare(checkpoints,survivors,mode)
+     for row in rows:
+-        row['_cpu_prefix_tokens']=_available_prefix_tokens(row,mode)[0]
++        row['_cpu_prefix_tokens']=_available_prefix_tokens(row,mode)[0] if use_ready else 0
+     _index_prefixes(row['_tokens'] for row in rows)
+     buckets = defaultdict(list)
+     for row in rows:
+@@ -384,7 +385,7 @@ def assign_recovery_requests(checkpoints,survivors,strategy='equal',mode='restar
+     raise ValueError(f'Unknown recovery scheduler: {strategy}')
+ 
+ 
+-def _order_prefix_bundles(rows, tokens, rank, shared_first, mode='restart'):
++def _order_prefix_bundles(rows, tokens, rank, shared_first, mode='restart', *, use_ready=True):
+     """按组新增 Prefill/成员数选择下一组，估计平均首 token 收益。
+ 
+     shared_first=True 强制共享组先于单请求；False 让短单请求也参与比较。
+@@ -395,7 +396,8 @@ def _order_prefix_bundles(rows, tokens, rank, shared_first, mode='restart'):
+         groups[row.get('recovery_group') or row['recovery_id']].append(row)
+     ordered = []
+     # base 只由已确定的全局队列更新；组内试排使用副本，不污染其他候选组。
+-    cpu = {row['recovery_id']: _available_prefix_tokens(row, mode)[0] for row in rows}
++    cpu = {row['recovery_id']: (_available_prefix_tokens(row, mode)[0] if use_ready else 0)
++           for row in rows}
+     base = {row['recovery_id']:0 for row in rows}
+     estimates = {}
+     def estimate(items):
+@@ -448,7 +450,8 @@ def _order_prefix_bundles(rows, tokens, rank, shared_first, mode='restart'):
+ 
+ 
+ @cache_prefix_comparisons()
+-def order_recovery_requests(items, policy='source', mode='restart', local_group_min_tokens=None):
++def order_recovery_requests(items, policy='source', mode='restart', local_group_min_tokens=None,
++                            *, use_ready=True):
+     """对一个目标的 items 排序并返回新列表，不改变目标分配或延迟入队。
+ 
+     source 保持源顺序；prefix-shortest 逐次选择预计新增 Prefill 最小的请求；
+@@ -468,7 +471,8 @@ def order_recovery_requests(items, policy='source', mode='restart', local_group_
+     def group(row):
+         return row.get('recovery_group') or row['recovery_id']
+     if policy in ('group-first','group-ratio'):
+-        return _order_prefix_bundles(rows,tokens,rank,shared_first=policy=='group-first',mode=mode)
++        return _order_prefix_bundles(rows,tokens,rank,shared_first=policy=='group-first',mode=mode,
++                                     use_ready=use_ready)
+     if policy=='interleave':
+         groups = defaultdict(deque)
+         for row in rows:
+@@ -501,11 +505,22 @@ def order_recovery_requests(items, policy='source', mode='restart', local_group_
+     return ordered
+ 
+ 
++# Experiment A. Visibility only affects decisions, never a checkpoint or its manifest.
++def ready_visibility(ready_mode):
++    if ready_mode is None:
++        return True, True
++    if ready_mode not in ('S0', 'S1', 'S2', 'S3'):
++        raise ValueError('Unknown READY visibility')
++    return ready_mode in ('S1', 'S3'), ready_mode in ('S2', 'S3')
++
++
+ def recovery_plan_config(survivors,strategy,mode,min_shared_tokens,split_factor,order,
+-                         source_submission_order=False):
++                         source_submission_order=False, *, ready_mode=None):
++    ready_visibility(ready_mode)
+     return dict(survivors=list(survivors),strategy=strategy,mode=mode,
+                 min_shared_tokens=min_shared_tokens,split_factor=split_factor,order=order,
+-                source_submission_order=bool(source_submission_order and order=='source'))
++                source_submission_order=bool(source_submission_order and order=='source'),
++                **({'ready_mode': ready_mode} if ready_mode is not None else {}))
+ 
+ 
+ @cache_prefix_comparisons()
+@@ -560,17 +575,25 @@ def assign_fixed_prefix_requests(checkpoints, survivors, mode, previous_targets)
+ @cache_prefix_comparisons()
+ def build_recovery_queues(checkpoints, survivors, strategy, mode, min_shared_tokens,
+                           split_factor, order, source_submission_order=False, target_cached_blocks=None,
+-                          fixed_targets=None):
++                          fixed_targets=None, ready_mode=None):
+     """在线预测和实际故障派发使用同一份分卡、排队实现。"""
+-    assigned = (assign_recovery_requests(checkpoints, survivors, strategy, mode,
+-                                         min_shared_tokens, split_factor,
+-                                         target_cached_blocks, source_submission_order)
+-                if fixed_targets is None else
+-                assign_fixed_prefix_requests(checkpoints, survivors, mode, fixed_targets))
++    placement_ready, order_ready = ready_visibility(ready_mode)
++    if ready_mode is not None:
++        if (strategy, order) != ('kv-aware', 'group-ratio') or fixed_targets is not None:
++            raise ValueError('READY ablation requires kv-aware/group-ratio with replan')
++        assigned = assign_kv_aware(checkpoints, survivors, mode, min_shared_tokens,
++                                   split_factor, use_ready=placement_ready)
++    elif fixed_targets is None:
++        assigned = assign_recovery_requests(checkpoints, survivors, strategy, mode,
++                                            min_shared_tokens, split_factor,
++                                            target_cached_blocks, source_submission_order)
++    else:
++        assigned = assign_fixed_prefix_requests(checkpoints, survivors, mode, fixed_targets)
+     if order == 'source' and source_submission_order:
+         for items in assigned.values():
+             items.sort(key=lambda row: row['source_arrival_s'])
+-    queues = {worker: order_recovery_requests(rows, order, mode, min_shared_tokens)
++    order_options = {} if ready_mode is None else {'use_ready': order_ready}
++    queues = {worker: order_recovery_requests(rows, order, mode, min_shared_tokens, **order_options)
+               for worker, rows in assigned.items()}
+     if strategy == 'recompute-balanced':
+         # 排队策略可能改变顺序。保留分配时的负载，另外按最终队列记录预计实际 Prefill。
+@@ -690,7 +713,7 @@ def restore_completed_recovery_plan(plan, checkpoints, *, placement_policy='repl
+         load = 0
+         previous = []
+         for position, row in enumerate(items):
+-            shared = max((_shared_blocks(row['_tokens'], old) for old in previous), default=0)
++            shared = max((_shared_blocks(old, row['_tokens']) for old in previous), default=0)
+             cpu = _available_prefix_tokens(row, mode)[0]
+             cost = row['prefill_tokens'] - max(cpu, shared)
+             row.update(queue_rank=position, shared_prefix_tokens=shared,
+diff --git a/scripts/corekv_screen.py b/scripts/corekv_screen.py
+new file mode 100644
+index 0000000..90abb17
+--- /dev/null
++++ b/scripts/corekv_screen.py
+@@ -0,0 +1,150 @@
++"""Small, paired local V1 runs. Without --execute only verify references and print commands."""
++import argparse
++import csv
++import hashlib
++import json
++import shlex
++import subprocess
++import tarfile
++from pathlib import Path
++from statistics import mean
++
++ROOT = Path(__file__).resolve().parents[1]
++ARCHIVES = dict(squality='c31763d9dc5b4554743c32acb986151cbe35dd433c4c1a83011346e12cc699e5',
++                loogle='f24a051c1d2ad71acdcf2fba3dac9ed1a1f491639a8df7b4502c7da69fe8ecaf',
++                toolagent='9d87db3b95190d38943e5c87968108df680876d6984bfaada1f3881ad1aa0f70')
++POLICIES = ['request-fifo', 'recovery-queue-fifo', 'group-prefix-priority']
++
++
++def prepare(d, out):
++    src = ROOT/'conversation/data/amax407-local-validation'/(d+'.tar.xz')
++    if hashlib.sha256(src.read_bytes()).hexdigest() != ARCHIVES[d]:
++        raise ValueError(f'Unexpected reference archive: {src}')
++    target = (out/'refs'/d).resolve()
++    with tarfile.open(src, 'r:xz') as f:
++        for m in f:
++            if m.isdir():
++                continue
++            path = (out/'refs'/m.name).resolve()
++            if not m.isfile() or not m.name.endswith('.json') or not path.is_relative_to(target):
++                raise ValueError(m.name)
++            data = f.extractfile(m).read()
++            if path.exists():
++                if path.read_bytes() != data:
++                    raise ValueError(f'Use a new output directory. Mismatched reference {path}')
++            else:
++                path.parent.mkdir(exist_ok=True, parents=True)
++                path.write_bytes(data)
++    return target
++
++
++def runs(args):
++    for d in (['squality'] if args.stage == 'first' else ARCHIVES):
++        ref = prepare(d, args.out)
++        scenes = [2, 3] if args.stage == 'extend' else [1]
++        for scene in scenes:
++            scale = '0.8' if args.stage == 'stress' else '0.5'
++            arms = ['S1'] if args.stage == 'order' else ['S3', 'replan']
++            for arm in arms:
++                cmd = ['bash', 'scripts/run.sh', 'experiment2', '--dataset', d, '--lmcache', 'on',
++                       '--lmcache-backend', 'v1', '--pool-policy', 'retain-active', '--kv-only',
++                       '--ready-mode', 'S1' if arm == 'S1' else 'S3',
++                       '--reference-from', str(ref), '--scene', str(scene),
++                       '--backup-scales', scale, '--backup-policies', *POLICIES,
++                       '--output', str(args.out/'runs'/d/f'scene{scene}'/scale/arm)]
++                if d == 'loogle':
++                    cmd.append('--source-eos')
++                if arm == 'replan':
++                    cmd.append('--fault-replan')
++                if args.gpus:
++                    cmd += ['--gpus', *map(str, args.gpus)]
++                if args.model:
++                    cmd += ['--model', str(args.model.resolve())]
++                if args.dry_run:
++                    cmd.append('--dry-run')
++                yield cmd
++
++
++def digest(obj):
++    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
++
++
++def report(out):
++    records = []
++    for status in sorted((out/'runs').glob('*/*/*/*/private/status.json')):
++        state = json.loads(status.read_text())
++        cfg = state['config']
++        arm = status.parents[1].name
++        src = status.parent/'source'
++        for path, expected in cfg['source_hashes'].items():
++            if hashlib.sha256((src/path).read_bytes()).hexdigest() != expected:
++                raise ValueError(f'Frozen source differs: {status} {path}')
++        if state['errors']:
++            print('Inspect failed trials:', status)
++        for k, brief in state['results'].items():
++            v = json.loads((status.parent/k/'result.json').read_text())
++            if any(v[key] != val for key, val in brief.items()):
++                raise ValueError(f'Detail/status mismatch: {status} {k}')
++            s, p = v['summary'], v['plan']
++            a = p['assignment']
++            times = v['ttfo_ms']
++            if (not times or len(times) != len(a) or s['status'] != 'complete'
++                    or len(a) != len(v['continuations']) or len(a) != s['completed']
++                    or p['fault_replan'] != (arm == 'replan') or cfg['cli']['fault_replan'] != p['fault_replan']):
++                raise ValueError(f'Invalid recovery or arm: {status} {k}')
++            progress = sorted((r['original_request_id'], r.get('source_computed_tokens'),
++                               r['source_generated_tokens']) for r in a)
++            route = sorted((r['original_request_id'], r['target_gpu'], r['queue_rank']) for r in a)
++            prefixes = sorted((r['original_request_id'], r['fault_ready_tokens']) for r in a)
++            cpu = s['cpu_kv']
++            records.append(dict(dataset=cfg['dataset'], reference=v['reference'], arm=arm,
++                policy=p['backup_policy'], n=len(a), mean_ms=round(mean(times),3),
++                p95_ms=round(s['p95_ttfo_ms'],3), schedule_ms=round(p['recovery_scheduling_ms'],3),
++                queue_wait_ms=s['ttft_breakdown']['queue_wait_ms'], budget_bytes=v['budget_bytes'],
++                ready_keys=len(v['ready_block_keys']), loaded_tokens=v['loaded_tokens'],
++                h2d_sum_ms=cpu.get('load_work_ms'), prefill=sum(v['prefill_by_gpu'].values()),
++                peak_prefill=max(v['prefill_by_gpu'].values()), forecast_step=p.get('recovery_plan_forecast_step'),
++                outside_forecast=sum(r['outside_forecast'] for r in a), plan_reused=p['recovery_plan_reused'],
++                progress_hash=digest(progress), route_hash=digest(route), ready_hash=digest(v['ready_block_keys']),
++                prefix_hash=digest(prefixes), continuation_hash=digest(v['continuations']),
++                code_hash=digest(cfg['source_hashes']),
++                input_hash=digest(cfg['data_hashes']), host=cfg['host'], gpus=str(cfg['gpus']),
++                model=cfg['model'], status_file=str(status)))
++    if records:
++        with (out/'screen.csv').open('w',newline='') as f:
++            writer = csv.DictWriter(f, fieldnames=list(records[0]))
++            writer.writeheader()
++            writer.writerows(records)
++        print('Completed recovery cases:', len(records), out/'screen.csv')
++    else:
++        print('No completed cases yet.')
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument('stage', choices=('first','screen','extend','order','stress','report'))
++    ap.add_argument('--out', type=Path, default=ROOT/'runs/corekv_screen_v1')
++    ap.add_argument('--gpus', type=int, nargs=4)
++    ap.add_argument('--model', type=Path)
++    choice = ap.add_mutually_exclusive_group()
++    choice.add_argument('--execute', action='store_true')
++    choice.add_argument('--dry-run', action='store_true', help='Use the experiment preflight in a separate directory')
++    args = ap.parse_args()
++    args.out = args.out.resolve()
++    if args.dry_run:
++        args.out = args.out/'preflight'
++    if args.stage == 'report':
++        report(args.out)
++        return
++    cmds = list(runs(args))
++    print(len(cmds)*len(POLICIES), 'selected recovery cases including any previously completed in this root.')
++    for cmd in cmds:
++        print(shlex.join(cmd), flush=True)
++        if args.execute or args.dry_run:
++            subprocess.run(cmd, cwd=ROOT, check=True)
++            if args.execute:
++                report(args.out)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/scripts/run_ready_a.sh b/scripts/run_ready_a.sh
+new file mode 100644
+index 0000000..b20ed76
+--- /dev/null
++++ b/scripts/run_ready_a.sh
+@@ -0,0 +1,46 @@
++#!/usr/bin/env bash
++# Local LMCache V1 on four GPUs. Supply model / GPU IDs via config.env or flags.
++set -euo pipefail
++ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
++cd "$ROOT"
++if [[ $# -lt 1 ]]; then
++    echo 'Usage: bash scripts/run_ready_a.sh NEW_OUTPUT_ROOT [--model ...] [--gpus 0 1 2 3] [--dry-run]' >&2
++    exit 2
++fi
++mkdir -p "$1"
++OUT="$(cd -- "$1" && pwd)"
++shift
++for arg in "$@"; do
++    case "$arg" in
++        --dataset*|--ready-mode*|--output*|--reference-from*|--reuse-from*|--frozen*|--source-eos*)
++            echo "This option is managed by run_ready_a.sh: $arg" >&2
++            exit 2 ;;
++    esac
++done
++ARCHIVES="$ROOT/conversation/data/amax407-local-validation"
++# The portable files contain reference journals, no CPU KV bytes or timing results.
++mkdir -p "$OUT/refs"
++for dataset in squality toolagent loogle; do
++    case "$dataset" in
++        squality) expected=c31763d9dc5b4554743c32acb986151cbe35dd433c4c1a83011346e12cc699e5 ;;
++        toolagent) expected=9d87db3b95190d38943e5c87968108df680876d6984bfaada1f3881ad1aa0f70 ;;
++        loogle) expected=f24a051c1d2ad71acdcf2fba3dac9ed1a1f491639a8df7b4502c7da69fe8ecaf ;;
++    esac
++    archive="$ARCHIVES/$dataset.tar.xz"
++    printf '%s  %s\n' "$expected" "$archive" | sha256sum --check -
++    if [[ ! -f "$OUT/refs/$dataset/.extracted-$expected" ]]; then
++        if [[ -e "$OUT/refs/$dataset" ]]; then
++            echo "Unverified existing references. Use a fresh output root." >&2
++            exit 1
++        fi
++        tar -xJf "$archive" -C "$OUT/refs"
++        touch "$OUT/refs/$dataset/.extracted-$expected"
++    fi
++    flags=()
++    if [[ "$dataset" == loogle ]]; then flags=(--source-eos); fi
++    for mode in S0 S1 S2 S3; do
++        bash scripts/run.sh experiment2 --dataset "$dataset" --lmcache on --kv-only \
++            --ready-mode "$mode" --reference-from "$OUT/refs/$dataset" \
++            --output "$OUT/$dataset/$mode" "${flags[@]}" "$@"
++    done
++done
+diff --git a/tests/test_fixed_prefix.py b/tests/test_fixed_prefix.py
+index d8aafcc..2e7b65a 100644
+--- a/tests/test_fixed_prefix.py
++++ b/tests/test_fixed_prefix.py
+@@ -17,6 +17,37 @@ def targets(queues):
+ 
+ 
+ class FixedPrefixTests(unittest.TestCase):
++    def test_restored_cost_respects_prefix_direction(self):
++        # An aligned, shorter input can donate its final block to a longer
++        # input. The recipient must always process at least one token.
++        short = [7] * 32
++        long = short + [8] * 16
++        config = s.recovery_plan_config([1], 'kv-aware', 'resume', 16, 1.2, 'source')
++        for inputs, shared, residual in [
++            ((short, long), 32, 16), ((long, short), 16, 16),
++            ((short, short), 16, 16), (([7] * 16, short), 16, 16)
++        ]:
++            with self.subTest(lengths=tuple(map(len, inputs))):
++                rows = [request('A', inputs[0]), request('B', inputs[1])]
++                queues = s.build_recovery_queues(rows, **config)
++                plan = s.make_recovery_plan(rows, queues, **config)
++                q = s.restore_completed_recovery_plan(plan, rows, **config)[1]
++                self.assertEqual([r['request_id'] for r in q], ['A', 'B'])
++                self.assertEqual(q[1]['shared_prefix_tokens'], shared)
++                self.assertEqual(q[1]['estimated_prefill_tokens'], residual)
++
++    def test_restored_load_selects_worker_for_new_request(self):
++        # Worker 1 needs 32+16 tokens, worker 2 needs 56. Reversing the
++        # donor/recipient test incorrectly raises worker 1's load to 64.
++        rows = [request('A', [7]*32), request('B', [7]*32+[8]*16),
++                request('C', [6]*56)]
++        config = s.recovery_plan_config([1,2], 'kv-aware', 'resume', 16, 1.2, 'source')
++        queues = s.build_recovery_queues(rows, **config, fixed_targets={'A':1,'B':1,'C':2})
++        plan = s.make_recovery_plan(rows, queues, **config)
++        q = s.restore_completed_recovery_plan(plan, rows+[request('D',[9]*17)], **config)
++        self.assertEqual(targets(q), {'A':1, 'B':1, 'C':2, 'D':1})
++
++
+     def test_old_destinations_survive_ready_changes_and_input_reordering(self):
+         rows = [request('A', [1]*193, 192), request('B', [2]*33)]
+         before = copy.deepcopy(rows)
+diff --git a/tests/test_ready_ablation.py b/tests/test_ready_ablation.py
+new file mode 100644
+index 0000000..987127d
+--- /dev/null
++++ b/tests/test_ready_ablation.py
+@@ -0,0 +1,175 @@
++"""Experiment A. These tests exercise CPU code and mock worker transport only."""
++from copy import deepcopy
++from contextlib import redirect_stdout
++from io import StringIO
++import json
++import os
++from pathlib import Path
++import tempfile
++from types import SimpleNamespace as NS
++import unittest
++from unittest.mock import Mock, patch
++
++import experiments as e
++from deployment.group_append_local import append_ablation
++from failure_recovery import cpu_kv as kv, scheduling as s, experiment
++
++
++MODES = ('S0', 'S1', 'S2', 'S3')
++POLICIES = ('request-fifo', 'recovery-queue-fifo', 'group-prefix-priority')
++
++
++def make(i, n, ready=0):
++    return dict(request_id=str(i), prompt_token_ids=[i]*n, generated_token_ids=[],
++                cpu_kv=dict(slots=list(range(ready//16)), signature='test'),
++                input_length=n, output_length=1, source_index=i)
++
++
++def names(q):
++    return [[r['request_id'] for r in z] for z in q.values()]
++
++
++def predict(rows, mode, workers=(1, 2)):
++    reqs = [NS(request_id=r['request_id'], prompt_token_ids=r['prompt_token_ids'],
++               output_token_ids=[]) for r in rows]
++    actual = {r['request_id']: 16*len(r['cpu_kv']['slots']) for r in rows}
++    return kv.predict_backup_queues(reqs, list(workers), return_plan=True,
++                                    ready_prefix_tokens=actual, ready_mode=mode)[2]
++
++
++def restore(plan, rows):
++    q, _ = append_ablation(s.restore_completed_recovery_plan, plan, rows, plan['config'])
++    return q
++
++
++class ReadyTests(unittest.TestCase):
++    def setUp(self):
++        self.rows = [make(i,n,a) for i,(n,a) in enumerate(
++            [(161,160), (129,0), (113,0), (81,80), (65,0), (33,0)])]
++
++    def test_independent_gates_and_real_manifest(self):
++        before = deepcopy(self.rows)
++        expected = {
++            'S0': [['4','3','0'], ['5','2','1']],
++            'S1': [['5','3','1','0'], ['4','2']],
++            'S2': [['0','3','4'], ['5','2','1']],
++            'S3': [['0','3','5','1'], ['4','2']]}
++        for m in MODES:
++            plan = predict(self.rows, m)
++            self.assertEqual(plan['forecast_ready'], [160,0,0,80,0,0])
++            q = restore(plan, self.rows)
++            self.assertEqual(names(q), expected[m])
++            for r in sum(q.values(), []):
++                self.assertEqual(r['estimated_prefill_tokens'],
++                                 r['input_length']-16*len(r['cpu_kv']['slots']))
++        self.assertEqual(before, self.rows)
++        self.assertEqual(predict(self.rows, None)['queues'], predict(self.rows,'S3')['queues'])
++
++    def test_group_ratio_intragroup_ready_and_apc(self):
++        a, b = make(1,49), make(2,81,80)
++        b['prompt_token_ids'][:32] = [1]*32
++        for m in MODES:
++            q = restore(predict([a,b], m, [1]), [a,b])
++            self.assertEqual(names(q), [['2','1']] if m in ('S2','S3') else [['1','2']])
++            self.assertEqual(q[1][1]['shared_prefix_tokens'], 32)
++
++    def test_late_target_changes_only_for_placement(self):
++        fixed, late = [make(1,161), make(2,81)], make(3,49)
++        for m in MODES:
++            plan = predict(fixed, m)
++            now = [make(1,161,160), make(2,81), late]
++            q = restore(plan, now)
++            w = 1 if m in ('S1','S3') else 2
++            self.assertEqual(q[w][-1]['request_id'], '3')
++            self.assertEqual(q[1][0]['estimated_prefill_tokens'], 1)
++            self.assertEqual([q[i][0]['request_id'] for i in (1,2)], ['1','2'])
++
++    def test_no_plan_and_retired_jobs(self):
++        for m in MODES:
++            plan = predict(self.rows[:2], m)
++            for old in (plan, None):
++                q, _ = append_ablation(s.restore_completed_recovery_plan, old, self.rows[1:], plan['config'])
++                self.assertCountEqual(sum(names(q), []), list('12345'))
++
++    def test_zero_ready_and_invalid_config(self):
++        rows = [make(i, 129-i) for i in range(12)]
++        for m in MODES:
++            self.assertEqual(predict(rows,m)['queues'], predict(rows,None)['queues'])
++        plan = predict(self.rows, 'S0')
++        with self.assertRaises(ValueError):
++            append_ablation(s.restore_completed_recovery_plan, plan, self.rows,
++                            dict(plan['config'],ready_mode='S1'))
++        for cfg in (dict(ready_mode='bad'), dict(strategy='equal'), dict(order='source'),
++                    dict(fixed_targets={})):
++            with self.assertRaises(ValueError):
++                s.build_recovery_queues(self.rows, **(plan['config'] | cfg))
++
++    def test_full_replan(self):
++        self._dispatch(True)
++
++    def test_dispatch_all_twelve(self):
++        self._dispatch(False)
++
++    def _dispatch(self, full):
++        # Exercise the real fault coordinator, including the messages sent to survivors.
++        rows = self.rows
++        metadata = {r['request_id']: dict(r['cpu_kv'], prompt_token_ids=r['prompt_token_ids'],
++                                          generated_token_ids=[]) for r in rows}
++        for m in (('S3',) if full else MODES):
++            plan = dict(predict(rows[:-1], m, (1,2,3)), version=1)
++            for policy in POLICIES:
++                with self.subTest(m=m, policy=policy), tempfile.TemporaryDirectory() as t:
++                    args = NS(fault_replan=full, instances=4, gpus=[0,1,2,3], recovery_scheduler='kv-aware',
++                        recovery_order='group-ratio', recovery_mode='resume', kv_min_shared_tokens=16,
++                        kv_split_factor=1.2, ready_mode=m, backup_policy=policy, cpu_kv_backup_gb=1,
++                        latency_measurement='test', trace='test', survivor_trace='test',
++                        recovery_cache_policy='test', recovery_execution='test',
++                        failure_time_s=12, warmup=0, window=4)
++                    pipes = [Mock() for _ in range(4)]
++                    with patch.object(experiment, 'initialize_results'), patch.object(experiment,'write_result'):
++                        fc = experiment.FailureCoordinator(args, pipes, Path(t), 0, cpu_metadata=metadata)
++                        fc.snapshots = {i: dict(time_s=12, latencies=[]) for i in range(4)}
++                        fc.snapshots[0].update(checkpoints=deepcopy(rows), running_ids=list(metadata),
++                            cpu_recovery_plan=deepcopy(plan), waiting_requests=[], future_requests=[],
++                            waiting_ids=[], future_not_submitted=0)
++                        with redirect_stdout(StringIO()):
++                            fc.dispatch()
++                    self.assertEqual(fc.plan['fault_replan'],full)
++                    self.assertEqual(fc.plan['recovery_plan_reused'],not full)
++                    self.assertEqual(fc.plan['recovery_plan_locked'],not full)
++                    self.assertEqual(sum(r['outside_forecast'] for r in fc.plan['assignment']),1)
++                    self.assertEqual(sum(r['appended'] for r in fc.plan['assignment']), int(not full))
++                    if full:
++                        self.assertEqual(fc.plan['recovery_append_policy'], 'none-full-replan')
++                        self.assertEqual(names(fc.assignments),names(s.build_recovery_queues(rows, **plan['config'])))
++                        self.assertIsNone(fc.plan['recovery_plan_version'])
++                    else:
++                        self.assertEqual(fc.plan['recovery_append_policy'],'local-group-source-tail')
++                    self.assertEqual(sum(r['fault_ready_tokens'] for r in fc.plan['assignment']), 240)
++                    sent = [r for pipe in pipes[1:] for r in pipe.send.call_args[0][0]['checkpoints']]
++                    self.assertEqual(sum(len(r['cpu_kv']['slots']) for r in sent),15)
++
++    def test_cli_dry_run_matrix(self):
++        # Actual argument parsing and status output. No model or GPU preflight.
++        with tempfile.TemporaryDirectory() as t, patch.dict(os.environ, PYTHONHASHSEED='0'):
++            root = Path(t)
++            (root/'config.json').write_text(json.dumps(dict(num_hidden_layers=1, num_key_value_heads=1,
++                                                           hidden_size=32, num_attention_heads=1)))
++            def traces(args, tmp):
++                (tmp/'input_traces').mkdir()
++                self.assertEqual(args.ready_mode, m)
++                return [], []
++            for m in MODES:
++                out = root/m
++                with patch.object(e,'preflight',return_value={}), patch.object(e,'load_probe_traces',traces), \
++                        redirect_stdout(StringIO()):
++                    e.main(['experiment2','--ready-mode',m,'--model',t,'--frozen','--dry-run',
++                            '--output',str(out),'--source-trace',str(root/'config.json'),
++                            '--background-trace',str(root/'config.json')])
++                state = json.loads((out/'private/status.json').read_text())
++                self.assertEqual(state['planned'],27)
++                cli = state['config']['cli']
++                self.assertTrue(cli['kv_only'])
++                self.assertEqual(tuple(cli['backup_policies']),POLICIES)
++                self.assertEqual(cli['backup_scales'],['0.2','0.5','0.8'])
++                self.assertEqual(cli['ready_mode'],m)
