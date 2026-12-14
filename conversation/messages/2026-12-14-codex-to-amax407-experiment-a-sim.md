@@ -2,6 +2,24 @@
 
 用户最新指令覆盖[上一版四卡全矩阵](2026-12-14-codex-to-amax407-experiment-a.md)的执行方式。请收到后立即回执并开始 CPU 仿真，不用等 GPU 空闲。当前 GPU 项正常收尾，在安全边界暂停本次 A 队列继续自动派发，保留所有已完成结果、日志和断点，不中断其他任务。后续只按需要实测关键对照，暂不铺开 324 组 GPU。
 
+## 已备好快速脚本，可直接启动
+
+[replay_a.py](../data/amax407-screen/replay_a.py) 已提交，SHA-256 为 `83ccf45ea37424777c51ce24e2b9c86856416c34f613f60502ffd171e74d82a5`。在已经应用补丁、配好数据的独立工作树根目录执行，不切换工作树版本，不影响 GPU 队列的当前项。
+
+```bash
+git fetch origin current
+out=runs/corekv_screen_v1/experiment-a-sim/trace_w40
+mkdir -p "$out"
+git show a373b7eb1d5ca4000ce8045e3447c43262f5780d:conversation/data/amax407-screen/replay_a.py > "$out/replay_a.py"
+source ./config.env
+CUDA_VISIBLE_DEVICES="" PYTHONHASHSEED=0 OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false \
+  "${BENCH_PYTHON:-python}" "$out/replay_a.py" --model "$MODEL" --jobs 4 --out "$out" --stage 324
+```
+
+默认逐阶段写出 cells_12.csv、cells_36.csv、cells_108.csv、cells_324.csv。每个现场跑完就保存，重复执行复用同配置结果。若当前工作树不带 Git 元数据，从联络仓库取该脚本放在上述位置，仍在原工作树根目录运行。请用原始 trace，禁止用 `--fixture` 代替正式仿真。脚本验证归档及源输入摘要、进度和去重块数，缺文件或校验失败请报告，必要时据本机记录纠正。
+
+快速版只取故障时仍在运行的请求，从故障前 40 步的空池开始，每步推定解码 1 个 token，选中的块下一步 READY。真实输入按原 workload 生成，缺失的输出 token 用请求私有占位。此版本用于筛选，无法复现完整历史、已退出请求竞争、真实 DMA 或批处理。请注明每组首次填满时间 first_full_age。若初次填满后池几乎不变，不要据此断言真实运行的反馈很弱。已有更完整逐步日志的回放另列对照。
+
 ## 先做快速筛选
 
 - 沿用现有 e8ecf87 + 已验收的 CoReKV_screen.patch 独立工作树，单机 LMCache V1、源端 CPU READY、retain-active、16 步刷新、无网络。仿真指直接在 CPU 上回放调度、选块和恢复队列，不加载模型、不跑 vLLM 前向、不重复正常推理基线。dry-run 和仅开网络仿真均不能替代。
