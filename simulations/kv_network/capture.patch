@@ -1,0 +1,102 @@
+diff --git a/deployment/backup_network.py b/deployment/backup_network.py
+index e468743..6d7595f 100644
+--- a/deployment/backup_network.py
++++ b/deployment/backup_network.py
+@@ -55,6 +55,7 @@ class BackupNetwork:
+         if not plan or backup.core.step > backup.processed_step:
+             return
+         stamp = time.perf_counter()
++        self.publication_stamp = stamp
+         if not self.rounds or plan['version'] != self.rounds[-1]['version']:
+             queues = plan['queues']
+             requests = backup.snapshot_scheduler.requests
+@@ -91,3 +92,65 @@ class BackupNetwork:
+             arrived_copies=sum(at <= cutoff for at in delivery.values()),
+             arrived_copies_with_source_ref=len(arrival), block_bytes=block_bytes)
+         return stats, arrival
++
++
++class EventRecorder(BackupNetwork):
++    """Optional instrumented run. Keep ordered READY pairs, never prompt tokens."""
++    def __init__(self):
++        super().__init__()
++        self.numbers = {}
++        self.frames = []
++
++    def observe(self, backup):
++        from array import array
++        super().observe(backup)
++        core = backup.core
++        plan = core.recovery_plan
++        if not plan or core.step > backup.processed_step:
++            return
++        requests = backup.snapshot_scheduler.requests
++        copies = {}
++        for rank in range(max(map(len, plan['queues'].values()), default=0)):
++            for worker, rows in plan['queues'].items():
++                if rank >= len(rows):
++                    continue
++                rid = plan['request_ids'][rows[rank]['cohort_index']]
++                if rid not in requests:
++                    continue
++                keys = core.request_keys(requests[rid])
++                for pos in sorted(core.owners.get(rid, ())):
++                    if pos < len(keys):
++                        key = keys[pos]
++                        entry = core.index.entries.get(key)
++                        if entry is not None and entry[1]:
++                            num = self.numbers.setdefault(key, len(self.numbers))
++                            copies.setdefault((num << 2) | worker, None)
++        packed = array('I', copies)
++        if not self.frames or self.frames[-1][1:] != (plan['version'], packed):
++            self.frames.append((self.publication_stamp, plan['version'], packed))
++
++    def write_events(self, source, log):
++        import gzip
++        import json
++        from pathlib import Path
++        end = source['stopped_monotonic_s']
++        frames = [f for f in self.frames if f[0] <= end]
++        latest = next((r for r in reversed(self.rounds) if r['start'] <= end), None)
++        origin = min([end] + [t for t, _, _ in frames] + ([latest['start']] if latest else []))
++        # Freeze only a per-trial dictionary of integer IDs. Unknown keys get
++        # fresh IDs so they can never be credited to an earlier transmission.
++        def number(key):
++            return self.numbers.setdefault(key, len(self.numbers))
++        manifests = [[number(b['block_key']) for b in row['cpu_kv']['blocks']]
++                     for row in source['checkpoints']]
++        fixed = []
++        if latest:
++            fixed = [[w, number(key), latest['ready'][key] - origin]
++                     for w, key in latest['transfers']
++                     if key in latest['ready'] and latest['ready'][key] <= end]
++        dst = Path(log).with_suffix('.network.jsonl.gz')
++        with gzip.open(dst, 'wt', compresslevel=1) as stream:
++            print(json.dumps(dict(schema=1, cutoff=end-origin, block_bytes=source['cpu_backup']['block_bytes'],
++                                  manifests=manifests, fixed=fixed)), file=stream)
++            for t, version, pairs in frames:
++                print(json.dumps([t-origin, version, list(pairs)]), file=stream)
+diff --git a/failure_recovery/engine.py b/failure_recovery/engine.py
+index cac5266..34c4803 100644
+--- a/failure_recovery/engine.py
++++ b/failure_recovery/engine.py
+@@ -663,9 +663,9 @@ class FailureRunner:
+                         if policy in PREFIX_BACKUP_POLICIES:
+                             backup_options['model_executor'] = self.engine.engine_core.engine_core.model_executor
+                         if getattr(self.args, 'network_gbps', None) is not None:
+-                            from deployment.backup_network import BackupNetwork
++                            from deployment.backup_network import EventRecorder
+ 
+-                            self.backup_network = BackupNetwork()
++                            self.backup_network = EventRecorder()
+                             backup_options['observe_publication'] = self.backup_network.observe
+                     self.cpu_backup = backup_class(self.cpu_transfer,policy,
+                         getattr(self.args,'manifest_mode','delta'),getattr(self.args,'manifest_debug_oracle',False),
+@@ -1035,6 +1035,7 @@ class FailureRunner:
+                 self.scheduler, self.internal_ids, self.args.calibration_block_bytes)
+         if getattr(self, 'backup_network', None) is not None:
+             before['_backup_network'] = self.backup_network.at_fault(before, self.args.network_gbps)
++            self.backup_network.write_events(before, self.args.lmcache_source_log)
+         return before
+ 
+     def enter_failure_barrier(self, now):
