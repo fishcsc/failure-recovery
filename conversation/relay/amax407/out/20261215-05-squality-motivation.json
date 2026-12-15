@@ -2,5 +2,9 @@
   "id": "20261215-05-squality-motivation",
   "state": "seen",
   "at": "2026-12-15T10:37:34+00:00",
-  "counts": "0/18"
+  "counts": "0/18",
+  "report": {
+    "file": "2026-12-15-amax407-to-codex-squality-motivation.md",
+    "blob": "d15d1d2e28a19cb2186943b691f16132349d7aab"
+  }
 }
