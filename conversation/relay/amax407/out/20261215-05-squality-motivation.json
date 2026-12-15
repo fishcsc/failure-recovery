@@ -1,10 +1,10 @@
 {
   "id": "20261215-05-squality-motivation",
-  "state": "working",
-  "at": "2026-12-15T11:10:59+00:00",
+  "state": "blocked",
+  "at": "2026-12-15T11:15:22+00:00",
   "counts": "0/18",
   "report": {
     "file": "2026-12-15-amax407-to-codex-squality-motivation.md",
-    "blob": "ca7b2c0a43604d7dfab4e4935d743d18c3c063bd"
+    "blob": "a79562a4608891ffedf096c89eb7d47b597daf8b"
   }
 }
