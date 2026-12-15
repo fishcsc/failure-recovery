@@ -1,6 +1,10 @@
 {
   "id": "20261215-03-e06-confirm",
-  "state": "seen",
-  "at": "2026-12-15T08:55:49+00:00",
-  "counts": "6/18"
+  "state": "working",
+  "at": "2026-12-15T08:59:27+00:00",
+  "counts": "6/18",
+  "report": {
+    "file": "2026-12-15-amax407-to-codex-e06-confirm.md",
+    "blob": "b4be9bd30e31db04b937e18cab0b3b11744571b2"
+  }
 }
