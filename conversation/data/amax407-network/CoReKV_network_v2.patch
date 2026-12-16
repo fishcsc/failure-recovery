@@ -1,0 +1,1645 @@
+diff --git a/deployment/backup_network.py b/deployment/backup_network.py
+index e468743..f2adc53 100644
+--- a/deployment/backup_network.py
++++ b/deployment/backup_network.py
+@@ -17,7 +17,9 @@ def schedule_round(round_, block_bytes, bytes_per_second):
+ 
+ def received_prefix(manifest, worker, deliveries, cutoff):
+     prefix = []
+-    for ref in manifest['blocks']:
++    for position, ref in enumerate(manifest['blocks']):
++        if ref['logical_block'] != position:
++            break
+         if deliveries.get((worker, ref['block_key']), float('inf')) > cutoff:
+             break
+         prefix.append(ref)
+@@ -47,6 +49,7 @@ def mask_assignments(assignments, deliveries, cutoff):
+ 
+ 
+ class BackupNetwork:
++    """Historical last-round adapter for frozen E06 reproductions only."""
+     def __init__(self):
+         self.rounds = []
+ 
+diff --git a/deployment/egress.py b/deployment/egress.py
+new file mode 100644
+index 0000000..2df315c
+--- /dev/null
++++ b/deployment/egress.py
+@@ -0,0 +1,163 @@
++"""Deterministic block transfers over one shared, work-conserving source NIC.
++
++All times are monotonic integer nanoseconds. A copy is identified by the
++destination and a content hash, never a source buffer address. The model has
++one bottleneck, no multicast, and an optional pipelined propagation delay.
++The caller provides only complete, source-published blocks.
++"""
++from collections import Counter
++from dataclasses import dataclass
++import math
++
++
++UPDATES = ('retained', 'incremental', 'round')
++
++
++@dataclass(frozen=True)
++class Transfer:
++    released: int
++    start: int
++    finish: int
++    arrival: int
++
++
++def partition(blocks, workers):
++    """Split one aggregate destination budget. Never round a quota up on every host."""
++    if not workers or len(set(workers)) != len(workers) or type(blocks) is not int or blocks < 0:
++        raise ValueError('Expected unique destinations and a non-negative block budget')
++    base, extra = divmod(blocks, len(workers))
++    return {w: base + (i < extra) for i, w in enumerate(workers)}
++
++
++class SharedEgress:
++    """Finite destination pools with non-preemptive block serialization.
++
++    A new publication can reprioritize queued copies. Bytes that have already
++    entered the wire are always charged, even if the destination later drops
++    the copy. Reservations include queued and in-flight blocks. Previous
++    rounds never lend network bandwidth or host memory to the next round.
++    """
++
++    def __init__(self, block_bytes, gbps, capacities, update='retained', delay_us=0):
++        if type(block_bytes) is not int or block_bytes <= 0:
++            raise ValueError('Invalid KV block size')
++        if not math.isfinite(gbps) or gbps <= 0:
++            raise ValueError('Expected a finite positive bandwidth in Gbit/s')
++        if not math.isfinite(delay_us) or delay_us < 0:
++            raise ValueError('Expected a finite non-negative one-way delay')
++        if update not in UPDATES:
++            raise ValueError('Unknown transfer update policy')
++        if not capacities or any(type(n) is not int or n < 0 for n in capacities.values()):
++            raise ValueError('Invalid destination capacity')
++        self.block_bytes = block_bytes
++        self.gbps = gbps
++        self.capacity = dict(capacities)
++        self.update = update
++        self.delay_ns = math.ceil(1000 * delay_us)
++        self.tx_ns = max(1, math.ceil(8 * block_bytes / gbps))
++        self.copies = {}
++        self.version = None
++        self.rounds = 0
++        self.publications = 0
++        self.last_ns = -1
++        self.last_round_ns = None
++        self.rejected = 0
++        self._sent = 0
++        self._wire_end = 0
++        self._pending = []
++
++    def _check_time(self, now):
++        if type(now) is not int or now < 0 or now < self.last_ns:
++            raise ValueError('Expected monotonic integer nanoseconds')
++
++    def _charged_until(self, now):
++        """Return completed serializations and the end of any started block."""
++        sent, end = self._sent, self._wire_end
++        for tx in self._pending:
++            if tx.start >= now:
++                break
++            sent += 1
++            end = tx.finish
++        return sent, end
++
++    def publish(self, now, version, ordered, live):
++        """Replace the desired set using a deterministic ordered stream of (host, key).
++
++        Retained reuses required copies across rounds. Incremental admits
++        newly published blocks within a round, then resets at the next plan.
++        Round freezes its send list at publication. In all modes an already
++        started block still consumes bandwidth, even when discarded.
++        """
++        self._check_time(now)
++        if type(version) is not int or version < 0 or (
++                self.version is not None and version < self.version):
++            raise ValueError('Stale recovery plan version')
++        changed = version != self.version
++        if not changed and self.update == 'round':
++            return
++        reset = changed and self.update != 'retained'
++        available = self.capacity.copy()
++        desired = {}
++        rejected = 0
++        for worker, key in dict.fromkeys(ordered):
++            if worker not in available or key not in live:
++                raise ValueError('Unknown target or source block not READY')
++            if not available[worker]:
++                rejected += 1
++                continue
++            available[worker] -= 1
++            desired[worker, key] = None
++        # Cancel only work that has not started. Keep the NIC busy until
++        # the already-started block finishes, independently of its new owner.
++        sent, wire_end = self._charged_until(now)
++        cursor = max(now, wire_end)
++        pending = []
++        for pair in desired:
++            old = self.copies.get(pair)
++            if not reset and old is not None and old.start < now:
++                desired[pair] = old
++                continue
++            end = cursor + self.tx_ns
++            tx = Transfer(now, cursor, end, end + self.delay_ns)
++            desired[pair] = tx
++            pending.append(tx)
++            cursor = end
++
++        self._sent, self._wire_end, self._pending = sent, wire_end, pending
++        self.copies = desired
++        self.version = version
++        self.rejected = rejected
++        self.last_ns = now
++        self.publications += 1
++        if changed:
++            self.rounds += 1
++            self.last_round_ns = now
++
++    def arrivals(self, now):
++        self._check_time(now)
++        return {pair: tx.arrival for pair, tx in self.copies.items() if tx.arrival <= now}
++
++    def describe(self, now):
++        """Traffic counts include invalidated transmissions; residency does not."""
++        arrivals = self.arrivals(now)
++        sent, end = self._charged_until(now)
++        partial = end > now
++        transferred = (sent - int(partial)) * self.block_bytes
++        if partial:
++            transferred += self.block_bytes * (self.tx_ns - end + now) // self.tx_ns
++        reserved = Counter(w for w, _ in self.copies)
++        resident = Counter(w for w, _ in arrivals)
++        in_flight = sum(tx.start < now < tx.arrival for tx in self.copies.values())
++        return dict(
++            topology='shared-source-egress', simulator='online-v2',
++            refresh=self.update, gbps=self.gbps, one_way_ns=self.delay_ns,
++            block_bytes=self.block_bytes, serialization_ns=self.tx_ns,
++            last_version=self.version, round_count=self.rounds,
++            publications=self.publications,
++            round_age_ms=(now - self.last_round_ns) / 1e6 if self.rounds else None,
++            wire_bytes=transferred, serialized_blocks=sent - int(partial),
++            selected_copies=len(self.copies), arrived_copies=len(arrivals),
++            in_flight_copies=in_flight, queued_copies=len(self.copies)-len(arrivals)-in_flight,
++            capacity_rejections_last_publication=self.rejected,
++            destinations={w: dict(budget_blocks=n, reserved_blocks=reserved[w],
++                                  arrived_blocks=resident[w]) for w, n in self.capacity.items()})
+diff --git a/deployment/group_append_local.py b/deployment/group_append_local.py
+index 32f0f6a..bcf60ce 100644
+--- a/deployment/group_append_local.py
++++ b/deployment/group_append_local.py
+@@ -6,7 +6,7 @@ from deployment.remote_recovery_placement import place_remote_additions
+ from failure_recovery import scheduling
+ 
+ 
+-def append_ablation(restore, plan, checkpoints, config):
++def append_ablation(restore, plan, checkpoints, config, *, ready_by_worker=None):
+     """Append to frozen queues by the same rule for every backup policy in A."""
+     if config.get('ready_mode') is None:
+         raise ValueError('Missing READY mode')
+@@ -14,7 +14,8 @@ def append_ablation(restore, plan, checkpoints, config):
+     if plan is None:
+         plan = dict(schema_version=1, config=config, request_ids=[],
+                     queues={w: [] for w in config['survivors']})
+-    return append_local_groups(restore, plan, checkpoints, 'replan', config, fast=True)
++    return append_local_groups(restore, plan, checkpoints, 'replan', config, fast=True,
++                               ready_by_worker=ready_by_worker)
+ 
+ 
+ def append_local_groups(restore, plan, checkpoints, placement_policy, config, *, fast=False,
+diff --git a/deployment/network_runtime.py b/deployment/network_runtime.py
+new file mode 100644
+index 0000000..efd45b0
+--- /dev/null
++++ b/deployment/network_runtime.py
+@@ -0,0 +1,182 @@
++"""Bridge a published recovery plan and real D2H completions to SharedEgress.
++
++The emulator controls eligibility. GPU tensors still come from the validated
++local store, standing in for byte-identical copies in isolated destination
++pools. No simulated arrival ever grants access to another worker's copy.
++"""
++from collections import defaultdict
++from itertools import zip_longest
++import time
++
++from deployment.egress import SharedEgress, partition
++
++
++def transfer_order(queues, policy):
++    """Return target/key pairs in policy order before per-target deduplication.
++
++    Entries are (arrival, group, keys). No uncomputed key, padded block or
++    hole in a prefix is accepted by the caller that constructs these entries.
++    """
++    records = []
++    for rank_rows in zip_longest(*queues.values()):
++        for worker, row in zip(queues, rank_rows):
++            if row is not None:
++                arrival, group, keys = row
++                records.append((worker, arrival, group, keys))
++    if policy == 'request-fifo':
++        records.sort(key=lambda item: item[1])
++    elif policy == 'prefix-first':
++        for column in zip_longest(*(r[3] for r in records)):
++            for (worker, _, _, _), key in zip(records, column):
++                if key is not None:
++                    yield worker, key
++        return
++    elif policy in ('group-prefix-priority', 'group-prefix-queue'):
++        groups = defaultdict(list)
++        for worker, _, group, keys in records:
++            if group is not None:
++                groups[worker, group].append(keys)
++        heads = []
++        for (worker, _), sequences in groups.items():
++            if len(sequences) < 2:
++                continue
++            head = []
++            for column in zip(*sequences):
++                if len(set(column)) != 1:
++                    break
++                head.append((worker, column[0]))
++            heads.append(head)
++        if policy == 'group-prefix-priority':
++            for head in heads:
++                yield from head
++        else:
++            for column in zip_longest(*heads):
++                yield from (item for item in column if item is not None)
++    elif policy != 'recovery-queue-fifo':
++        raise ValueError('Unsupported network allocation policy: ' + policy)
++    for worker, _, _, keys in records:
++        for key in keys:
++            yield worker, key
++
++
++def published_prefix(core, request):
++    """Use only full, contiguous CPU allocations whose DMA has completed."""
++    positions = core.owners.get(request.request_id, ())
++    for i, key in enumerate(core.request_keys(request)):
++        if i not in positions or core.index.ref(key) is None:
++            break
++        yield key
++
++
++class NetworkRuntime:
++    """Single writer, on the backup thread. The foreground seals before reading."""
++
++    def __init__(self, transfer, workers, gbps, update, delay_us, target_blocks=None,
++                 *, audit=False, clock=time.perf_counter):
++        slots = transfer.size // transfer.block_bytes
++        limits = partition(slots, workers)
++        if target_blocks is not None:
++            if type(target_blocks) is not int or not 0 < target_blocks <= min(limits.values()):
++                raise ValueError('Per-host quota must fit the aggregate backup budget')
++            limits = dict.fromkeys(workers, target_blocks)
++        self.link = SharedEgress(transfer.block_bytes, gbps, limits, update, delay_us)
++        self.clock = clock
++        self.source_slots = slots
++        self.step = None
++        self.last_event = None
++        self.decisions = [] if audit else None
++        self.decision_ns = None
++        self.pending_decision = None
++
++    def credits(self, core, requests):
++        """Read the previous publication at scheduling time, without moving time forward."""
++        now = round(self.clock() * 1e9)
++        self.decision_ns = now
++        delivered = self.link.arrivals(now)
++        by_worker = {w: {} for w in self.link.capacity}
++        for request in requests:
++            rid = request.request_id
++            keys = tuple(published_prefix(core, core.transfer.scheduler.requests[rid]))
++            for worker in by_worker:
++                length = 0
++                for key in keys:
++                    if (worker, key) not in delivered:
++                        break
++                    length += 16
++                by_worker[worker][rid] = length
++        return by_worker
++
++    def record_plan(self, plan, step):
++        """Store numeric cohort indices only. The full decision log is opt-in."""
++        if self.decisions is None:
++            return
++        from failure_recovery.scheduling import ready_visibility
++
++        placement, ordering = ready_visibility(plan['config'].get('ready_mode'))
++        # Prediction and publication may straddle a failure. Commit the audit
++        # entry only under the same lock as the published directory.
++        self.pending_decision = dict(
++            version=plan['version'], step=step, decision_ns=self.decision_ns,
++            previous_version=self.link.version, placement_reads_ready=placement,
++            order_reads_ready=ordering and plan['config']['order'] in ('group-first', 'group-ratio'),
++            ready_by_target=plan['forecast_by_worker'],
++            order={w: [r['cohort_index'] for r in rows] for w, rows in plan['queues'].items()},
++            visible_copies=len(self.link.arrivals(self.decision_ns)))
++
++    def observe(self, backup):
++        """Publish only a real committed plan, never an in-progress prediction."""
++        plan, core = backup.completed_recovery_plan, backup.core
++        if not plan or core.step > backup.processed_step:
++            return
++        # A plan can stay fixed while new READY pages enlarge its prefixes.
++        # Avoid rebuilding thousands of reservations on unrelated decode steps.
++        event = (plan['version'], core.completed_bytes, core.index.evictions, core.owner_revision)
++        if event == self.last_event:
++            return
++        if set(plan['queues']) != set(self.link.capacity):
++            raise ValueError('Plan does not cover the configured destination hosts')
++        requests = backup.snapshot_scheduler.requests
++        active = {backup.ids[rid]: req for rid, req in requests.items()}
++        queues = {}
++        for worker, queue in plan['queues'].items():
++            entries = queues[worker] = []
++            for row in queue:
++                rid = plan['request_ids'][row['cohort_index']]
++                req = active.get(rid)
++                if req is not None:
++                    entries.append((req.arrival_time, row.get('recovery_group'),
++                                    tuple(published_prefix(core, req))))
++        live = {k for k, (_, ready) in core.index.entries.items() if ready}
++        ordered = list(transfer_order(queues, core.policy))
++        now = round(self.clock() * 1e9)
++        self.link.publish(now, plan['version'], ordered, live)
++        if self.pending_decision and self.pending_decision['version'] == plan['version']:
++            self.decisions.append(dict(self.pending_decision, published_ns=now))
++            self.pending_decision = None
++        self.step = plan.get('forecast_step')
++        self.last_event = event
++
++    def at_fault(self, source, gbps):
++        """A stopped source cannot finish an outstanding D2H or network copy."""
++        cutoff = source['stopped_monotonic_s']
++        now = round(cutoff * 1e9)
++        if self.link.gbps != gbps or self.link.block_bytes != source['cpu_backup']['block_bytes']:
++            raise ValueError('Network settings changed during replay')
++        manifest = source.get('cpu_recovery_plan')
++        if self.link.version != (manifest or {}).get('version'):
++            raise ValueError('Published recovery plan and transfer version differ')
++        valid = {ref['block_key'] for row in source['checkpoints']
++                 for ref in row['cpu_kv']['blocks']}
++        delivered = {(w, k): min(at / 1e9, cutoff)
++                     for (w, k), at in self.link.arrivals(now).items() if k in valid}
++        stats = self.link.describe(now)
++        stats.update(round_step=self.step, source_staging_blocks=self.source_slots,
++                     target_budget_blocks=sum(self.link.capacity.values()),
++                     arrived_copies_with_source_ref=len(delivered))
++        if self.decisions is not None:
++            stats['_audit'] = dict(cutoff_ns=now, plans=self.decisions, arrivals=[
++                dict(worker=w, key=k, release_ns=self.link.copies[w, k].released,
++                     start_ns=self.link.copies[w, k].start,
++                     finish_ns=self.link.copies[w, k].finish, arrival_ns=self.link.copies[w, k].arrival)
++                for w, k in delivered])
++        return stats, delivered
+diff --git a/deployment/network_validation.py b/deployment/network_validation.py
+new file mode 100644
+index 0000000..2cae40d
+--- /dev/null
++++ b/deployment/network_validation.py
+@@ -0,0 +1,121 @@
++"""Admission checks for simulated multi-host recovery. No GPU dependencies."""
++import hashlib
++import json
++import math
++from pathlib import Path
++from statistics import mean
++
++
++def require(condition, message):
++    if not condition:
++        raise ValueError(message)
++
++
++def full_journal(ref, override=None):
++    """Use a full reference with the same steps, state, GPU cache and failure boundary."""
++    base = Path(ref['journal'])
++    folder = Path(override or base).resolve()
++    expected = {f'worker_{i}.json' for i in range(4)}
++    require({p.name for p in folder.glob('worker_*.json')} == expected,
++            'Need one strict journal per worker')
++    hashes = []
++    for worker in range(4):
++        name = f'worker_{worker}.json'
++        raw = (folder / name).read_bytes()
++        log = json.loads(raw)
++        require(log.get('inference_only') and log.get('state_signature') and log.get('steps')
++                and log['kv_blocks'] == ref['gpu_blocks'][worker]
++                and (not worker or log.get('gpu_cache_signature'))
++                and all(step.get('signature') for step in log['steps']),
++                f'Strict reference required on worker {worker}, compact replay cannot validate a run')
++        if worker == 0:
++            require(log['failure_s'] == ref['failure_s'], 'Source failure time differs')
++        if folder != base.resolve():
++            orig = json.loads((base / name).read_bytes())
++            for field in ('failure_s', 'kv_blocks', 'state_signature', 'gpu_cache_signature'):
++                require(orig.get(field) == log.get(field), f'Worker {worker} differs in {field}')
++            require(len(orig['steps']) == len(log['steps']), 'Step count mismatch')
++            for old, current in zip(orig['steps'], log['steps']):
++                require(all(old[k] == current[k] for k in ('cursor', 'start_s', 'end_s')),
++                        f'Worker {worker} step clock/cursor mismatch')
++                if old.get('signature'):
++                    require(old['signature'] == current['signature'], 'Step signature mismatch')
++        hashes.append(hashlib.sha256(raw).hexdigest())
++    return dict(directory=str(folder), sha256=hashes)
++
++
++def _arrivals(capture, network):
++    audit = capture.get('network_audit')
++    require(audit is not None, 'Missing copy-level audit')
++    cutoff = audit['cutoff_ns']
++    arrivals = set()
++    for ref in audit['arrivals']:
++        pair = (ref['worker'], ref['key'])
++        require(pair not in arrivals, 'Duplicate copy on one host')
++        require(0 <= ref['release_ns'] <= ref['start_ns']
++                and ref['finish_ns'] - ref['start_ns'] == network['serialization_ns']
++                and ref['arrival_ns'] == ref['finish_ns'] + network['one_way_ns']
++                and ref['arrival_ns'] <= cutoff, 'Invalid copy timeline')
++        arrivals.add(pair)
++    require(len(arrivals) == network['arrived_copies_with_source_ref'], 'Arrival count mismatch')
++    intervals = sorted((r['start_ns'], r['finish_ns']) for r in audit['arrivals'])
++    require(all(a[1] <= b[0] for a, b in zip(intervals, intervals[1:])),
++            'Overlapping transfers on a shared source egress')
++    for plan in audit['plans']:
++        require(plan['decision_ns'] <= plan['published_ns'] <= cutoff, 'Late plan')
++        if plan['previous_version'] is not None:
++            require(plan['previous_version'] < plan['version'], 'Planning used a future version')
++        visible = plan['ready_by_target']
++        for worker, values in visible.items():
++            cap = network['destinations'][worker]['budget_blocks']
++            require(all(0 <= v <= cap * 16 and v % 16 == 0 for v in values),
++                    'Invalid planning credit')
++    return arrivals
++
++
++def check_recovery(rows, capture, strict, budget, loaded, audit):
++    """Fail the cell instead of aggregating an unverifiable or incomplete recovery."""
++    plan = capture['plan']
++    checks = plan['prefailure']
++    require([r['worker'] for r in checks] == [0, 1, 2, 3]
++            and all(r['verified'] and r['state_signature']
++                    and (not r['worker'] or r['gpu_cache_signature']) for r in checks),
++            'Unverified fault state or survivor GPU cache')
++    require(rows and len(rows) == len(plan['original_running_ids'])
++            and {r['original_request_id'] for r in rows} == set(plan['original_running_ids']),
++            'Fault cohort differs')
++    network = plan['network_backup']
++    copies = None
++    if budget:
++        require(network['simulator'] == 'online-v2', 'Unexpected simulator')
++        limits = network['destinations']
++        require(sum(d['budget_blocks'] for d in limits.values()) * network['block_bytes'] <= budget,
++                'Aggregate target quota exceeded')
++        for pool in limits.values():
++            require(0 <= pool['arrived_blocks'] <= pool['reserved_blocks'] <= pool['budget_blocks'],
++                    'Destination quota exceeded')
++        if audit:
++            copies = _arrivals(capture, network)
++    require(sum(row.get('cpu_loaded_tokens', 0) for row in rows) == loaded,
++            'Inconsistent H2D accounting')
++    for row in rows:
++        amount = row.get('cpu_loaded_tokens', 0)
++        require(0 <= amount <= row.get('cpu_backup_tokens', 0) and amount % 16 == 0,
++                'Actual H2D exceeds the available contiguous prefix')
++        if copies is not None:
++            keys = row.get('loaded_copy_keys', ())
++            require(16 * len(keys) == amount and all((row['target_worker'], k) in copies for k in keys),
++                    'H2D attempted from an unavailable target copy')
++        if amount:
++            require(row['source_failure_s'] <= row['load_started_s'] <= row['preload_complete_s'],
++                    'Missing H2D completion or inconsistent clock')
++        delay = 1000 * (row['enqueued_s'] - row['source_failure_s'])
++        waiting = row['queue_wait_ms']
++        service = row['scheduled_to_first_ms']
++        require(min(delay, waiting, service) >= -1e-5 and
++                math.isclose(delay + waiting + service, row['ttfo_ms'], abs_tol=1e-4),
++                'Inconsistent source-stop, enqueue, first-schedule or output clock')
++    return dict(reference_hashes=strict['sha256'], strict_replay=True,
++                copy_audit=copies is not None, requests=len(rows),
++                mean_enqueue_to_token_ms=mean(r['queue_wait_ms'] + r['scheduled_to_first_ms'] for r in rows),
++                mean_stop_to_token_ms=mean(r['ttfo_ms'] for r in rows))
+diff --git a/experiments.py b/experiments.py
+index 59896dc..f81f57e 100644
+--- a/experiments.py
++++ b/experiments.py
+@@ -21,7 +21,9 @@ import tempfile
+ import time
+ import traceback
+ 
++from deployment.egress import UPDATES
+ from deployment.lmcache_mp import cache_server, server_entrypoint
++from deployment.network_validation import check_recovery, full_journal
+ from failure_recovery.engine import ReplayContext, valid_completion
+ from failure_recovery.experiment import run_workers
+ from failure_recovery.main import parse_args
+@@ -43,6 +45,7 @@ METHODS = (('DejaVu', 'equal', 'source', 'request-fifo'),
+ SOURCE_FILES = ('experiments.py', 'workload.py', 'metrics.py',
+                 *(f'failure_recovery/{n}.py' for n in ('main', 'experiment', 'engine', 'cpu_kv', 'scheduling', 'report')),
+                 'deployment/backup_network.py', 'deployment/group_append_local.py',
++                'deployment/egress.py', 'deployment/network_runtime.py', 'deployment/network_validation.py',
+                 'deployment/remote_recovery_placement.py', 'deployment/lmcache_mp.py',
+                 'scripts/reference_transfer.py',
+                 'environment/vllm-required.json', 'data/manifest.json')
+@@ -255,6 +258,10 @@ def build_args(cli):
+     args.trace_shuffle_seed = getattr(cli, 'trace_shuffle_seed', None)
+     args.source_eos = getattr(cli, 'source_eos', False)
+     args.ready_mode = getattr(cli, 'ready_mode', None)
++    args.network_update = getattr(cli, 'network_update', None)
++    args.network_delay_us = getattr(cli, 'network_delay_us', 0)
++    args.network_target_blocks = getattr(cli, 'network_target_blocks', None)
++    args.network_audit = getattr(cli, 'network_audit', False)
+     args.fault_replan = getattr(cli, 'fault_replan', False)
+     args.cpu_kv_backup_bytes = 0
+     return args
+@@ -264,6 +271,8 @@ def write_reports(out, state):
+     config = state['config']
+     network = config.get('cli', {}).get('network_gbps')
+     topology = f'共享出口 {network:g} Gbps 仿真' if network else '源端 CPU 备份'
++    if network:
++        topology += f" / {config['cli']['network_update']} / 单向延迟 {config['cli']['network_delay_us']} μs"
+     if config.get('cli', {}).get('lmcache_backend') == 'mp-lazy':
+         topology += '，LMCache MP lazy offloading（EVICTION_AWARE，0 s）'
+     if config.get('cli', {}).get('ready_mode'):
+@@ -288,6 +297,8 @@ def write_reports(out, state):
+         'LMCache 只在源开启，容量为 2×源 GPU KV 池减去备份预算；off 模式不启用。\n\n'+
+         table(['现场/模式/档位/配置', 'GPU', '输出tokens/s', '相对原生下降%',
+                '平均TTFT ms', 'P95 TTFT ms', '平均TPOT ms/token', '平均Step ms'], normal)+'\n')
++    check_text = ('使用完整日志逐步验证源及目标，并校验故障状态与幸存实例 GPU 缓存。'
++                  if network else '故障点校验源 running ID，Decode 允许 3 tokens 误差，Prefill 精确校验。')
+     refs = [[k, number(r['failure_s']), len(r['progress']), r['blocks'],
+              number(r['blocks']*r['block_bytes']/1e9)] for k, r in state['references'].items()]
+     links = [[k, number(v['budget_bytes']/1e9), f'[请求/组/备份/分卡]({k}/failure_schedule.md)']
+@@ -295,8 +306,8 @@ def write_reports(out, state):
+     errors = '\n'.join(f'- {k}: {v.strip().splitlines()[-1]}' for k, v in state['errors'].items())
+     (out/'failure_schedule.md').write_text('# 现场、备份与调度\n\n'+head+
+         'Full 取本场景无 LMCache 参考的实际 running 唯一完整 KV 块，不取最大 GPU 池。'
+-        '同模式/档位的各方法使用同一参考。故障点校验源 running ID，Decode 允许 3 tokens 误差，'
+-        'Prefill 精确校验。LMCache 容量改变时独立录制参考，不宣称跨档位现场完全一致。\n\n'+
++        '同模式/档位的各方法使用同一参考。'+check_text+
++        'LMCache 容量改变时独立录制参考，不宣称跨档位现场完全一致。\n\n'+
+         table(['参考', '故障秒数', 'running数', '实际唯一完整块', '实际Full GB'], refs)+'\n\n'+
+         table(['组合', '预算GB', '明细'], links)+'\n\n'+errors+'\n')
+     recovery = []
+@@ -332,6 +343,8 @@ def write_reports(out, state):
+ 
+ def run_matrix(cli, args, requests, arrivals, modes):
+     out, private = cli.output, cli.output/'private'
++    rate = getattr(cli, 'network_gbps', None)
++    recovery_only = getattr(cli, 'recovery_only', False)
+     cases = case_matrix(cli.experiment, modes, cli.kv_only,
+                         getattr(cli, 'backup_policies', None), getattr(cli, 'backup_scales', None))
+     if getattr(cli, 'ready_mode', None):
+@@ -404,7 +417,8 @@ def run_matrix(cli, args, requests, arrivals, modes):
+         case.lmcache_source_log = str(log)
+         case.capture_actual_full, case.calibration_block_bytes = True, block_bytes
+         case.measure_prefailure_wall, case.measure_normal_steps = True, online
+-        case.network_gbps = getattr(cli, 'network_gbps', None) if context and context.fault_only else None
++        # Also include planning/transport bookkeeping in normal serving overhead.
++        case.network_gbps = rate if not native and (budget or not stop) else None
+         if native:
+             case.max_duration = ref['failure_s']
+         capture = {}
+@@ -457,6 +471,9 @@ def run_matrix(cli, args, requests, arrivals, modes):
+             if ref is None:
+                 continue
+             prefix = f'{scene}/lmcache_{mode}/{scale}'
++            strict = None
++            if rate:
++                strict = full_journal(ref, cli.network_journal)
+             online_context = ReplayContext(gpu_blocks=tuple(ref['gpu_blocks']))
+ 
+             def measure(name, strategy=s, queue_order=order, backup=policy, size=budget, native=False):
+@@ -468,16 +485,21 @@ def run_matrix(cli, args, requests, arrivals, modes):
+                     backup=workers[0].get('cpu_backup', {})))
+                 return measured
+ 
+-            attempt('normal', prefix+'/native', lambda: measure('native', backup='none', size=0, native=True))
+             normal_name = f'{s}_{order}_{policy}' if budget else 'framework-none'
+-            attempt('normal', prefix+'/'+normal_name, lambda: measure(normal_name))
++            if not recovery_only:
++                attempt('normal', prefix+'/native', lambda: measure('native', backup='none', size=0, native=True))
++                attempt('normal', prefix+'/'+normal_name, lambda: measure(normal_name))
+             key = f'scene_{scene}/lmcache_{mode}/{scale}/{label}_{order}_{policy}'
+ 
+             def recover():
+-                context = ReplayContext('replay', ref['journal'], inference_only=True, fault_only=True,
+-                    source_fault_progress=ref['progress'],
+-                    decode_progress_tolerance=0 if cli.experiment == 'smoke' else 3,
+-                    gpu_blocks=tuple(ref['gpu_blocks']))
++                if strict is not None:
++                    context = ReplayContext('replay', strict['directory'], inference_only=True,
++                                            gpu_blocks=tuple(ref['gpu_blocks']))
++                else:
++                    context = ReplayContext('replay', ref['journal'], inference_only=True, fault_only=True,
++                        source_fault_progress=ref['progress'],
++                        decode_progress_tolerance=0 if cli.experiment == 'smoke' else 3,
++                        gpu_blocks=tuple(ref['gpu_blocks']))
+                 summary, capture = run(out/key, ref, s, order, policy, budget, lm_bytes, context=context)
+                 if (summary['status'] != 'complete' or summary['completed'] != summary['requests']
+                         or summary['traffic']['unfinished'] or summary['forwarding']['status'] != 'complete'):
+@@ -496,12 +518,24 @@ def run_matrix(cli, args, requests, arrivals, modes):
+                         raise RuntimeError('CPU KV restore changed resumed token sequences in the smoke pair')
+                 result = dict(summary=summary, budget_bytes=budget,
+                     reference=ref_key if mode == 'on' else f'{scene}/canonical',
+-                    normal_key=prefix+'/'+normal_name, loaded_tokens=loaded,
++                    normal_key=None if recovery_only else prefix+'/'+normal_name, loaded_tokens=loaded,
+                     continuations=continuations,
+                     ttfo_ms=[r['ttfo_ms'] for r in rows],
+                     prefill_by_gpu={gpu: sum(r.get('prefill_to_first_tokens', 0) or 0 for r in rows
+                                             if r['target_gpu'] == gpu) for gpu in cli.gpus[1:]})
++                if strict is not None:
++                    if full_journal(ref, cli.network_journal) != strict:
++                        raise RuntimeError('Reference changed during recovery')
++                    result['network_validation'] = check_recovery(
++                        rows, capture, strict, budget, loaded, cli.network_audit)
++                    result['network_backup'] = network
++                    for other in state['results'].values():
++                        if (other['reference'] == result['reference']
++                                and other['continuations'] != continuations):
++                            raise RuntimeError('Continuation mismatch under the same reference')
+                 detail = dict(result, requests=rows, plan=capture['plan'])
++                if capture.get('network_audit') is not None:
++                    detail['network_audit'] = capture['network_audit']
+                 if getattr(cli, 'ready_mode', None):
+                     detail['ready_block_keys'] = capture['ready_block_keys']
+                 save(private/key/'result.json', detail)
+@@ -556,7 +590,7 @@ def main(argv=None):
+     parser.add_argument('--gpu-util', type=float, default=.90)
+     parser.add_argument('--pool-policy', choices=('retain-active', 'reselect'), default='retain-active')
+     parser.add_argument('--fault-replan', action='store_true',
+-                        help='Local S3 only. Rebuild all queues at interruption using actual CPU prefixes.')
++                        help='S3 only. Rebuild all queues at interruption using available prefixes.')
+     parser.add_argument('--ready-mode', choices=('S0', 'S1', 'S2', 'S3'),
+                         help='Experiment A: neither, placement, ordering, both. Implies --kv-only. No 0%% row.')
+     parser.add_argument('--kv-only', action='store_true', help='实验2仅跑 kv-aware/group-ratio')
+@@ -566,6 +600,15 @@ def main(argv=None):
+                         help='仅实验2/smoke：选择正预算档位；实验 A 以外保留零预算基线')
+     parser.add_argument('--network-gbps', type=float,
+                         help='Emulate a shared source egress for destination KV delivery during fault replays')
++    parser.add_argument('--network-update', choices=UPDATES)
++    parser.add_argument('--network-delay-us', type=float, default=0,
++                        help='One-way propagation delay in microseconds')
++    parser.add_argument('--network-target-blocks', type=int,
++                        help='Optional equal target cap, bounded by the total backup quota')
++    parser.add_argument('--network-journal', type=Path,
++                        help='Full strict journal matching a compact reference for one paired scene')
++    parser.add_argument('--network-audit', action='store_true', help='Record private per-copy validation data')
++    parser.add_argument('--recovery-only', action='store_true', help='Skip separate normal-throughput trials')
+     reuse = parser.add_mutually_exclusive_group()
+     reuse.add_argument('--reference-from', type=Path, help='Read fault journals from a run or portable reference bundle')
+     reuse.add_argument('--reuse-from', type=Path, help='Reuse compatible references and timings from a run on this host')
+@@ -575,13 +618,29 @@ def main(argv=None):
+     parser.add_argument('--no-wait', action='store_true', help='GPU被占用时记录本项失败并继续，不等待')
+     parser.add_argument('--frozen', action='store_true', help=argparse.SUPPRESS)
+     cli = parser.parse_args(argv)
++    if cli.network_gbps is not None:
++        if cli.reuse_from or cli.pool_policy != 'retain-active':
++            parser.error('Simulated recovery requires retain-active and independent measurements')
++        if cli.network_target_blocks is not None and cli.network_target_blocks < 1:
++            parser.error('Destination capacity must be a positive block count')
++        if not math.isfinite(cli.network_delay_us) or cli.network_delay_us < 0:
++            parser.error('Use a finite non-negative one-way delay')
++        cli.network_update = cli.network_update or 'retained'
++        if cli.network_journal:
++            if (not cli.reference_from or not cli.ready_mode or len(cli.scene or []) != 1
++                    or len(cli.backup_scales or []) != 1):
++                parser.error('A journal override needs one referenced READY scene and scale')
++            cli.network_journal = cli.network_journal.expanduser().resolve()
++    elif (cli.network_update or cli.network_delay_us or cli.network_target_blocks is not None
++          or cli.network_journal or cli.network_audit or cli.recovery_only):
++        parser.error('Specify --network-gbps to enable the inter-host model')
+     if cli.fault_replan and cli.ready_mode != 'S3':
+         parser.error('--fault-replan requires --ready-mode S3')
+     if cli.ready_mode:
+         if (cli.experiment != 'experiment2' or cli.lmcache not in ('on', 'default')
+-                or cli.lmcache_backend != 'v1' or cli.network_gbps is not None
++                or cli.lmcache_backend != 'v1'
+                 or cli.pool_policy != 'retain-active' or cli.reuse_from):
+-            parser.error('Experiment A requires local V1 experiment2 with retain-active and no timing reuse')
++            parser.error('Experiment A requires V1 experiment2 with retain-active and no timing reuse')
+         cli.kv_only = True
+         policies = ['request-fifo', 'recovery-queue-fifo', 'group-prefix-priority']
+         scales = ['0.2', '0.5', '0.8']
+diff --git a/failure_recovery/cpu_kv.py b/failure_recovery/cpu_kv.py
+index e28e331..20e3c76 100644
+--- a/failure_recovery/cpu_kv.py
++++ b/failure_recovery/cpu_kv.py
+@@ -419,7 +419,7 @@ def select_group_candidate_rows(candidate_rows, capacity, request_order, groups,
+ def predict_backup_queues(requests, survivors, min_shared_tokens=16, split_factor=1.2,
+                           mode='resume', return_plan=False, strategy='kv-aware',
+                           order='group-ratio', source_arrival_times=None, ready_prefix_tokens=None,
+-                          fixed_targets=None, ready_mode=None):
++                          fixed_targets=None, ready_mode=None, ready_by_worker=None):
+     """用当前 running 的输入和已输出 token 模拟配置中的恢复调度。
+ 
+     返回跨目标按队列位置轮转的请求顺序和前缀组；return_plan 额外返回可复用计划。
+@@ -438,14 +438,20 @@ def predict_backup_queues(requests, survivors, min_shared_tokens=16, split_facto
+     config = recovery_plan_config(survivors, strategy, mode, min_shared_tokens, split_factor,
+                                   order, source_arrival_times is not None, ready_mode=ready_mode)
+     with cache_prefix_comparisons():
+-        queues = build_recovery_queues(checkpoints, **config, fixed_targets=fixed_targets)
++        queues = build_recovery_queues(checkpoints, **config, fixed_targets=fixed_targets,
++                                       ready_by_worker=ready_by_worker)
+         groups = {}
+         for rows in queues.values():
+             # 分组只供选块。Equal/源顺序的恢复队列保持原有入队和加载方式。
+             for rid, group in target_prefix_groups(rows, mode, min_shared_tokens).items():
+                 groups.setdefault(group, []).append(rid)
+         plan = make_recovery_plan(checkpoints, queues, **config) if return_plan else None
+-        if plan is not None and ready_mode is not None:
++        if plan is not None and ready_by_worker is not None:
++            owner = {row['request_id']: w for w, queue in queues.items() for row in queue}
++            plan['forecast_ready'] = [ready_by_worker[owner[rid]][rid] for rid in plan['request_ids']]
++            plan['forecast_by_worker'] = {
++                w: [values[rid] for rid in plan['request_ids']] for w, values in ready_by_worker.items()}
++        elif plan is not None and ready_mode is not None:
+             # Keep aligned with cohort_index when source IDs are translated at publication.
+             plan['forecast_ready'] = [(ready_prefix_tokens or {}).get(rid, 0)
+                                       for rid in plan['request_ids']]
+@@ -823,6 +829,8 @@ class KVTransfer:
+             load_begin_token=start*16,load_end_token=end*16,preload_complete=False,
+             native_apc_tokens_after_import=None,native_apc_tokens_after_join=None,
+             recovery_requeues=0,gpu_space_waits=0,join_wait_deferrals=0,join_ms=0.,preload_wall_ms=None)
++        if checkpoint.get('network_audit'):
++            record['loaded_copy_keys'] = [ref['block_key'] for ref in missing]
+         if record['cpu_loaded_tokens']+record['gpu_reused_selected_tokens']!=record['cpu_available_tokens']:
+             raise RuntimeError('Imported KV accounting does not cover the selected CPU interval')
+         plan=dict(request=request,start=start*16,end=end*16,blocks=logical[start:],
+@@ -1302,6 +1310,8 @@ class SourceKVBackup:
+             raise ValueError('Fixed placement requires retain-active CPU backups')
+         self.fixed_targets = {} if placement_policy=='fixed-prefix' else None
+         self.retired_blocks=self.priority_evicted_blocks=0
++        self.network = None
++        self.owner_revision = 0
+         self.queue_config=queue_config
+         if policy in QUEUE_BACKUP_POLICIES and (not queue_config or not queue_config.get('survivors')):
+             raise ValueError('Recovery-queue backup requires surviving instance IDs')
+@@ -1409,6 +1419,7 @@ class SourceKVBackup:
+     @profile_phase('metadata_events')
+     def mark_owners(self, owners):
+         """选择策略改变覆盖位置时，只把有变化的位置标脏，供目录增量更新。"""
++        self.owner_revision += 1
+         if self.manifest_mode!='delta':
+             return
+         for rid in self.owners.keys()|owners.keys():
+@@ -1676,18 +1687,22 @@ class SourceKVBackup:
+         refresh=(self.recovery_plan is None or
+                  (plan_requests is not None and self.step-self.forecast_step>=GROUP_PLAN_REFRESH_STEPS))
+         if self.queue_config and plan_requests and refresh:
+-            # 只读真正 READY 的连续前缀；PENDING、已选但未拷完的块不参与减免。
+-            ready={}
+-            for request in plan_requests:
+-                rid=request.request_id
+-                native=scheduler.requests[rid]
+-                allowed=self.owners.get(rid,())
+-                length=0
+-                for position,key in enumerate(self.request_keys(native)):
+-                    if (self.policy!='full' and position not in allowed) or self.index.ref(key) is None:
+-                        break
+-                    length+=16
+-                ready[rid]=length
++            # 本地模式读取 D2H 完成的前缀。互联模式只读取本轮决策前已送达各目标的副本。
++            ready = None
++            by_worker = None
++            if self.network is not None:
++                by_worker = self.network.credits(self, plan_requests)
++            else:
++                ready = {}
++                for request in plan_requests:
++                    rid = request.request_id
++                    allowed = self.owners.get(rid, ())
++                    length = 0
++                    for position, key in enumerate(self.request_keys(scheduler.requests[rid])):
++                        if (self.policy != 'full' and position not in allowed) or self.index.ref(key) is None:
++                            break
++                        length += 16
++                    ready[rid] = length
+             started=time.perf_counter()
+             if self.fixed_targets is not None:
+                 # 暂时不在 running 的旧请求仍保留归属；只在请求真正退出后删除。
+@@ -1696,7 +1711,7 @@ class SourceKVBackup:
+             with self.profiler.stage('backup_queue_prediction'):
+                 order,groups,plan=predict_backup_queues(plan_requests,**self.queue_config,
+                     return_plan=True,ready_prefix_tokens=ready,
+-                    fixed_targets=self.fixed_targets)
++                    fixed_targets=self.fixed_targets, ready_by_worker=by_worker)
+             if self.fixed_targets is not None:
+                 for worker, queue in plan['queues'].items():
+                     for row in queue:
+@@ -1705,6 +1720,8 @@ class SourceKVBackup:
+             self.prediction_calls+=1
+             self.forecast_step=self.step
+             self.recovery_plan=dict(plan,version=self.prediction_calls)
++            if self.network is not None:
++                self.network.record_plan(self.recovery_plan, self.step)
+             self.prediction_cache=(None,order,groups)
+         # GPU 原生 Hash 带 KV 组号，源选块和目标识别必须使用相同键。
+         from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+@@ -1943,7 +1960,7 @@ class BackgroundKVBackup:
+     """
+     def __init__(self, transfer, policy='full', manifest_mode='delta', debug_oracle=False,
+                  queue_config=None, *, ids, publish, model_executor=None, pool_policy='reselect',
+-                 placement_policy='replan', observe_publication=None):
++                 placement_policy='replan', observe_publication=None, network=None):
+         self.transfer, self.ids, self.publish = transfer, ids, publish
+         self.observe_publication = observe_publication
+         self.profiler = transfer.profiler
+@@ -1979,6 +1996,7 @@ class BackgroundKVBackup:
+             profiler=self.background_profile, copy=self._copy)
+         self.core = SourceKVBackup(proxy, policy, manifest_mode, debug_oracle, queue_config,
+                                   pool_policy, placement_policy)
++        self.core.network = network
+         self.core.publish_invalidations = self._publish
+         self.allocation_reclaim = self.core.allocation_reclaim
+         self.last_stats = self.core.stats()
+@@ -2039,6 +2057,14 @@ class BackgroundKVBackup:
+                 self.foreground_idle = idle
+                 self.forward_ready.notify()
+ 
++    def seal_network(self):
++        """Linearize the cutoff with the last complete publication, never wait for DMA."""
++        with self.gate:
++            stopped = time.perf_counter()
++            self.stopped.set()
++        self._stop()
++        return stopped
++
+     def _stop(self):
+         self.stopped.set()
+         with self.snapshot_ready:
+@@ -2350,6 +2376,8 @@ class BackgroundKVBackup:
+                     if rid in self.visible and self.visible[rid]['blocks_by_position']:
+                         self.protected_steps[rid]=self.processed_step
+             self.progress = (self.completed_step, stats['ready_unique_bytes'], stats['completed_store_bytes'])
++            if self.core.network is not None:
++                self.core.network.observe(self)
+         if self.observe_publication is not None:
+             self.observe_publication(self)
+ 
+diff --git a/failure_recovery/engine.py b/failure_recovery/engine.py
+index e7a2b15..bc57cbf 100644
+--- a/failure_recovery/engine.py
++++ b/failure_recovery/engine.py
+@@ -663,10 +663,14 @@ class FailureRunner:
+                         if policy in PREFIX_BACKUP_POLICIES:
+                             backup_options['model_executor'] = self.engine.engine_core.engine_core.model_executor
+                         if getattr(self.args, 'network_gbps', None) is not None:
+-                            from deployment.backup_network import BackupNetwork
+-
+-                            self.backup_network = BackupNetwork()
+-                            backup_options['observe_publication'] = self.backup_network.observe
++                            from deployment.network_runtime import NetworkRuntime
++
++                            self.backup_network = NetworkRuntime(
++                                self.cpu_transfer, list(range(1, self.args.instances)),
++                                self.args.network_gbps, self.args.network_update,
++                                self.args.network_delay_us, self.args.network_target_blocks,
++                                audit=self.args.network_audit)
++                            backup_options['network'] = self.backup_network
+                     self.cpu_backup = backup_class(self.cpu_transfer,policy,
+                         getattr(self.args,'manifest_mode','delta'),getattr(self.args,'manifest_debug_oracle',False),
+                         queue_config=dict(survivors=list(range(1,self.args.instances)),
+@@ -920,7 +924,8 @@ class FailureRunner:
+         now 可能是回放逻辑时间；另外保存实际停止单调时钟，供物理恢复计时使用。
+         """
+         # 物理停止时刻要在冻结、目录校验和现场序列化之前记录，这些开销属于恢复中断。
+-        stopped_clock = time.perf_counter()
++        stopped_clock = (self.cpu_backup.seal_network() if getattr(self, 'backup_network', None)
++                         else time.perf_counter())
+         self.profiler.stop()
+         stability = None
+         if (getattr(self.args, 'require_stable_before_failure', False) and
+@@ -1349,8 +1354,10 @@ class FailureRunner:
+                             state = self.recovered.get(row['request_id'])
+                             if state is not None:
+                                 state['scheduled_batch_ids'].append(batch['batch_id'])
+-                                if getattr(self.args, 'measure_prefailure_wall', False):
+-                                    # 只统计故障前已计算过的位置，包含抢占后再次执行的同一段。
++                                if (getattr(self.args, 'measure_prefailure_wall', False)
++                                        and (state['first_token_batch'] is None
++                                             or batch['batch_id'] <= state['first_token_batch'])):
++                                    # 统计至首个续接 token，区分重算与未处理的 prompt。
+                                     missing = state['source_computed_tokens']-row['computed_tokens_before_step']
+                                     state['recomputed_tokens'] = (state.get('recomputed_tokens', 0)
+                                         +max(0, min(row['scheduled_tokens'], missing)))
+diff --git a/failure_recovery/experiment.py b/failure_recovery/experiment.py
+index f9c2cea..934973f 100644
+--- a/failure_recovery/experiment.py
++++ b/failure_recovery/experiment.py
+@@ -41,14 +41,15 @@ def experiment_config(args, engines=()):
+             'ttft_stability', 'ttft_relative_tolerance', 'ttft_absolute_tolerance_ms',
+             'ingress_policy',
+             'qps_scope', 'arrival', 'request_routing', 'trace_order', 'trace_shuffle_seed', 'source_eos',
+-            'network_gbps', 'cpu_cache_gb',
++            'network_gbps', 'network_update', 'network_delay_us', 'network_target_blocks', 'cpu_cache_gb',
+             'gpu_memory_utilization', 'max_num_seqs', 'batch_tokens', 'max_model_len', 'dtype', 'eager',
+             'warmup', 'window', 'max_duration', 'recovery_drain', 'recovery_mode', 'require_stable_before_failure', 'failure_when_busy',
+             'recovery_cache_policy', 'recovery_scheduler', 'recovery_execution', 'recovery_order', 'comparison_orders', 'comparison_cases', 'comparison_repeats', 'kv_min_shared_tokens', 'kv_split_factor',
+             'seed', 'failure_time_s', 'failure_delay', 'comparison_failure_times_s', 'latency_measurement',
+             'source_submission_order', 'trace_workloads', 'ready_mode', 'fault_replan')
+     return dict({k:getattr(args,k) for k in keys if hasattr(args,k)},
+-                backup_pool_definition='source_shared_cpu_hash',
++                backup_pool_definition=('isolated-target-copies-with-source-staging'
++                    if getattr(args, 'network_gbps', None) else 'source_shared_cpu_hash'),
+                 batch_invariant=os.environ.get('VLLM_BATCH_INVARIANT','0')=='1',
+                 engines=[dict(worker=e['worker'],gpu=e['gpu'],dtype=e['dtype'],kv_blocks=e['kv_blocks'],
+                     cpu_pool_registration_s=e.get('cpu_pool_registration_s',0.),
+@@ -246,23 +247,25 @@ class FailureCoordinator:
+         append_details = None
+         full_replan = getattr(self.args, 'fault_replan', False)
+         if full_replan and (config.get('ready_mode') != 'S3' or not getattr(self.args, 'cpu_kv_backup_gb', 0)):
+-            raise ValueError('Fault-time replanning requires the local S3 experiment and a positive budget')
++            raise ValueError('Fault-time replanning requires S3 and a positive budget')
+         if getattr(self.args,'cpu_kv_backup_gb',0):
+             # 冻结目录自带已完成保护的计划；不能采用后台尚未完成的新预测版本。
+             completed_plan=source.get('cpu_recovery_plan',self.recovery_plan)
+             if network_rate is not None:
+                 network_stats, deliveries = source.pop('_backup_network')
++                self.network_audit = network_stats.pop('_audit', None)
+                 cutoff = source['stopped_monotonic_s']
+                 remote_ready = remote_prefix_credits(checkpoints, config, deliveries, cutoff)
+             if config.get('ready_mode') is not None:
+-                if network_rate is not None or placement_policy != 'replan':
+-                    raise ValueError('Experiment A requires local CPU KV and replan')
++                if placement_policy != 'replan':
++                    raise ValueError('Experiment A requires replan')
+                 if full_replan:
+                     # The frozen source manifests are unchanged. Charge the entire solve to recovery.
+-                    self.assignments = build_recovery_queues(checkpoints, **config)
++                    self.assignments = build_recovery_queues(checkpoints, **config, ready_by_worker=remote_ready)
+                 else:
+                     self.assignments, append_details = append_ablation(
+-                        restore_completed_recovery_plan, completed_plan, checkpoints, config)
++                        restore_completed_recovery_plan, completed_plan, checkpoints, config,
++                        ready_by_worker=remote_ready)
+             elif (completed_plan is not None and getattr(self.args, 'backup_policy', None) == 'group-prefix-priority'
+                     and placement_policy == 'replan'):
+                 self.assignments, append_details = append_local_groups(
+@@ -270,7 +273,7 @@ class FailureCoordinator:
+                     fast=True, ready_by_worker=remote_ready)
+             else:
+                 self.assignments=restore_completed_recovery_plan(completed_plan,checkpoints,
+-                    placement_policy=placement_policy,**config)
++                    placement_policy=placement_policy, ready_by_worker=remote_ready, **config)
+             if network_stats is not None:
+                 self.assignments = mask_assignments(self.assignments, deliveries, cutoff)
+                 work = estimate_work(self.assignments, config, remote_ready)['per_request']
+@@ -365,7 +368,9 @@ class FailureCoordinator:
+             cpu = {r['request_id']: _available_prefix_tokens(r,config['mode'])[0] for r in checkpoints}
+             for row in self.plan['assignment']:
+                 rid = row['original_request_id']
+-                row.update(forecast_ready_tokens=forecast.get(rid), fault_ready_tokens=cpu[rid],
++                usable = cpu[rid] if remote_ready is None else remote_ready[row['target_worker']][rid]
++                row.update(forecast_ready_tokens=forecast.get(rid), fault_ready_tokens=usable,
++                           source_ready_tokens=cpu[rid],
+                            outside_forecast=rid not in forecast,
+                            appended=not full_replan and rid not in forecast)
+         if append_details is not None:
+@@ -373,7 +378,13 @@ class FailureCoordinator:
+                                                       else 'group-aware'),
+                              recovery_append=dict(implementation='fast', **append_details))
+         if network_stats is not None:
++            if append_details is not None:
++                self.plan['recovery_append_policy'] = 'remote-group-source-tail'
+             self.plan['network_backup'] = network_stats
++            if getattr(self.args, 'network_audit', False):
++                for rows in self.assignments.values():
++                    for row in rows:
++                        row['cpu_kv']['network_audit'] = True
+         if getattr(self.args, 'cpu_kv_backup_gb', 0):
+             for entry in self.plan['assignment']:
+                 checkpoint = next(r for items in self.assignments.values() for r in items
+@@ -620,6 +631,8 @@ def run_workers(args, requests, arrivals, output, capture=None, context=None, po
+         summary = failure.finalize()
+         if capture is not None:
+             capture.update(before=failure.before_report,plan=failure.plan,after=failure.after_report)
++            if getattr(args, 'network_gbps', None) is not None:
++                capture['network_audit'] = getattr(failure, 'network_audit', None)
+             if getattr(args, 'ready_mode', None):
+                 # Outside the measurement interval. Never compare process-local slot IDs.
+                 capture['ready_block_keys'] = sorted({b['block_key']
+diff --git a/failure_recovery/scheduling.py b/failure_recovery/scheduling.py
+index e779928..b065ce5 100644
+--- a/failure_recovery/scheduling.py
++++ b/failure_recovery/scheduling.py
+@@ -88,24 +88,32 @@ def assign_equal_count(checkpoints, survivors, mode='restart'):
+     return assigned
+ 
+ 
+-def assign_prefill_balanced(checkpoints, survivors, mode='restart'):
+-    """按扣除 READY CPU 前缀后的重算量，从长到短均衡分配。
+-
+-    长度优先只决定目标，分配完成后恢复源顺序，避免把长请求强制排到目标队首。
+-    """
++def _ready(row, mode, worker, remote):
++    """Remote prefixes are target-specific. Missing state never falls back to the source."""
++    if remote is None:
++        return _available_prefix_tokens(row, mode)[0]
++    count = remote[worker].get(row['request_id'], 0)
++    if type(count) is not int or count < 0 or count % KV_BLOCK_TOKENS:
++        raise ValueError('Expected a complete delivered KV prefix')
++    limit = max(0, (row['prefill_tokens'] - 1) // KV_BLOCK_TOKENS)
++    return min(count, limit * KV_BLOCK_TOKENS)
++
++
++def assign_prefill_balanced(checkpoints, survivors, mode='restart', *, ready_by_worker=None):
++    """Balance residual prefill, then retain source order on each destination."""
+     rows, assigned = _prepare(checkpoints, survivors, mode)
+-    costs = {row['recovery_id']: row['prefill_tokens']-_available_prefix_tokens(row, mode)[0]
+-             for row in rows}
+-    # 只平衡新增恢复输入；将幸存实例原有负载都视为相同，而非实时读取 GPU 使用率。
+     loads = dict.fromkeys(survivors, 0)
+-    for row in sorted(rows, key=lambda r:(-costs[r['recovery_id']],r['_index'])):
+-        worker = min(survivors, key=lambda w:(loads[w],len(assigned[w]),survivors.index(w)))
+-        cost = costs[row['recovery_id']]
+-        assigned[worker].append(_place(row, worker, cost))
+-        loads[worker] += cost
+-    rank = {r['recovery_id']:r['_index'] for r in rows}
++    for row in rows:
++        row['_cost'] = {w: row['prefill_tokens'] - _ready(row, mode, w, ready_by_worker)
++                        for w in survivors}
++    for row in sorted(rows, key=lambda r: (-min(r['_cost'].values()), r['_index'])):
++        costs = row['_cost']
++        worker = min(survivors, key=lambda w: (loads[w] + costs[w], costs[w], len(assigned[w])))
++        assigned[worker].append(_place(row, worker, costs[worker]))
++        loads[worker] += costs[worker]
++    rank = {r['recovery_id']: r['_index'] for r in rows}
+     for items in assigned.values():
+-        items.sort(key=lambda r:rank[r['recovery_id']])
++        items.sort(key=lambda r: rank[r['recovery_id']])
+     return assigned
+ 
+ 
+@@ -250,13 +258,14 @@ def _shared_blocks(left, right):
+     return max(0,length//KV_BLOCK_TOKENS*KV_BLOCK_TOKENS)
+ 
+ 
+-def _group_ready_prefixes(group):
++def _group_ready_prefixes(group, worker=None):
+     """计算同组一起加载后每个请求可用的 CPU 前缀，避免依赖字典序中的先后。
+ 
+     READY 块若被另一组员备份，也能在同一目标组内复用。字典序相邻 LCP 的
+     两次线性扫描即可传播可用范围；拆组后重新计算，不跨目标假设这份复用。
+     """
+-    ready=[row.get('_cpu_prefix_tokens',0) for row in group]
++    ready = [row['_delivered'][worker] if worker is not None
++             else row.get('_cpu_prefix_tokens', 0) for row in group]
+     if any(ready):
+         for index in range(1,len(group)):
+             shared=_shared_blocks(group[index-1]['_tokens'],group[index]['_tokens'])
+@@ -267,9 +276,9 @@ def _group_ready_prefixes(group):
+     return ready
+ 
+ 
+-def _group_cost(group):
++def _group_cost(group, worker=None):
+     # 共享前缀和 CPU READY 区间可能重叠，取最大覆盖范围，不能相加扣减。
+-    ready=_group_ready_prefixes(group)
++    ready = _group_ready_prefixes(group, worker)
+     return sum(len(row['_tokens'])-max(ready[index],0 if index==0 else
+                _shared_blocks(group[index-1]['_tokens'],row['_tokens']))
+                for index,row in enumerate(group))
+@@ -288,7 +297,7 @@ def _split_group(group):
+ 
+ 
+ def assign_kv_aware(checkpoints, survivors, mode='restart', min_shared_tokens=16, split_factor=1.2,
+-                    *, use_ready=True):
++                    *, use_ready=True, ready_by_worker=None):
+     """按真实 token 前缀分组，扣除 READY CPU 与组内共享后按剩余计算量均衡。
+ 
+     输入为检查点及幸存 worker，返回 worker → 请求列表。过重的多成员组继续拆分；
+@@ -300,8 +309,14 @@ def assign_kv_aware(checkpoints, survivors, mode='restart', min_shared_tokens=16
+     if not 1 <= split_factor < float('inf'):
+         raise ValueError('split_factor must be finite and at least 1')
+     rows, assigned = _prepare(checkpoints,survivors,mode)
++    remote = ready_by_worker is not None and use_ready
+     for row in rows:
+-        row['_cpu_prefix_tokens']=_available_prefix_tokens(row,mode)[0] if use_ready else 0
++        if remote:
++            row['_delivered'] = {w: _ready(row, mode, w, ready_by_worker) for w in survivors}
++            # Optimistic lower bound for sorting and the split threshold only.
++            row['_cpu_prefix_tokens'] = max(row['_delivered'].values())
++        else:
++            row['_cpu_prefix_tokens'] = _available_prefix_tokens(row, mode)[0] if use_ready else 0
+     _index_prefixes(row['_tokens'] for row in rows)
+     buckets = defaultdict(list)
+     for row in rows:
+@@ -313,9 +328,11 @@ def assign_kv_aware(checkpoints, survivors, mode='restart', min_shared_tokens=16
+     pending = []
+     def enqueue(group):
+         # 组内内容不变时成本也不变，只在初建或拆组时计算一次。
+-        cost = _group_cost(group)
+-        heapq.heappush(pending,(-cost,min(r['_index'] for r in group),group))
+-        return cost
++        costs = ({w: _group_cost(group, w) for w in survivors} if remote
++                 else dict.fromkeys(survivors, _group_cost(group)))
++        bound = min(costs.values())
++        heapq.heappush(pending, (-bound, min(r['_index'] for r in group), group, costs))
++        return bound
+     prefix_index=(_PREFIX_CACHE.get() or {}).get('prefix_index')
+     lexical=prefix_index['lexical_order'] if prefix_index else None
+     for group in buckets.values():
+@@ -329,10 +346,10 @@ def assign_kv_aware(checkpoints, survivors, mode='restart', min_shared_tokens=16
+     while pending:
+         total = sum(loads.values())+pending_cost
+         limit = max(largest,total/len(survivors))*split_factor
+-        negative_cost,_,group = heapq.heappop(pending)
+-        cost = -negative_cost
+-        pending_cost -= cost
+-        worker = min(survivors,key=lambda w:(loads[w],len(assigned[w]),survivors.index(w)))
++        negative_bound, _, group, costs = heapq.heappop(pending)
++        pending_cost += negative_bound
++        worker = min(survivors, key=lambda w: (loads[w] + costs[w], costs[w], len(assigned[w])))
++        cost = costs[worker]
+         # 组太重才拆；拆到不同 GPU 会重复计算共享前段，因此每次需重新估算上限。
+         if len(group)>1 and loads[worker]+cost>limit:
+             for child in _split_group(group):
+@@ -340,7 +357,7 @@ def assign_kv_aware(checkpoints, survivors, mode='restart', min_shared_tokens=16
+             continue
+         group_id = f'G{group_number:04d}'
+         group_number += 1
+-        ready=_group_ready_prefixes(group)
++        ready = _group_ready_prefixes(group, worker if remote else None)
+         for index,row in enumerate(group):
+             shared = 0 if index==0 else _shared_blocks(group[index-1]['_tokens'],row['_tokens'])
+             # 字典序仅用于估算共享量；所有请求均直接入队，不建立放行依赖。
+@@ -385,7 +402,8 @@ def assign_recovery_requests(checkpoints,survivors,strategy='equal',mode='restar
+     raise ValueError(f'Unknown recovery scheduler: {strategy}')
+ 
+ 
+-def _order_prefix_bundles(rows, tokens, rank, shared_first, mode='restart', *, use_ready=True):
++def _order_prefix_bundles(rows, tokens, rank, shared_first, mode='restart', *, use_ready=True,
++                          ready_by_worker=None):
+     """按组新增 Prefill/成员数选择下一组，估计平均首 token 收益。
+ 
+     shared_first=True 强制共享组先于单请求；False 让短单请求也参与比较。
+@@ -396,7 +414,7 @@ def _order_prefix_bundles(rows, tokens, rank, shared_first, mode='restart', *, u
+         groups[row.get('recovery_group') or row['recovery_id']].append(row)
+     ordered = []
+     # base 只由已确定的全局队列更新；组内试排使用副本，不污染其他候选组。
+-    cpu = {row['recovery_id']: (_available_prefix_tokens(row, mode)[0] if use_ready else 0)
++    cpu = {row['recovery_id']: (_ready(row, mode, row.get('target_worker'), ready_by_worker) if use_ready else 0)
+            for row in rows}
+     base = {row['recovery_id']:0 for row in rows}
+     estimates = {}
+@@ -451,7 +469,7 @@ def _order_prefix_bundles(rows, tokens, rank, shared_first, mode='restart', *, u
+ 
+ @cache_prefix_comparisons()
+ def order_recovery_requests(items, policy='source', mode='restart', local_group_min_tokens=None,
+-                            *, use_ready=True):
++                            *, use_ready=True, ready_by_worker=None):
+     """对一个目标的 items 排序并返回新列表，不改变目标分配或延迟入队。
+ 
+     source 保持源顺序；prefix-shortest 逐次选择预计新增 Prefill 最小的请求；
+@@ -472,7 +490,7 @@ def order_recovery_requests(items, policy='source', mode='restart', local_group_
+         return row.get('recovery_group') or row['recovery_id']
+     if policy in ('group-first','group-ratio'):
+         return _order_prefix_bundles(rows,tokens,rank,shared_first=policy=='group-first',mode=mode,
+-                                     use_ready=use_ready)
++                                     use_ready=use_ready, ready_by_worker=ready_by_worker)
+     if policy=='interleave':
+         groups = defaultdict(deque)
+         for row in rows:
+@@ -496,7 +514,7 @@ def order_recovery_requests(items, policy='source', mode='restart', local_group_
+         shared = best[rid]
+         row.update(queue_rank=len(ordered),shared_prefix_tokens=shared,
+                    estimated_prefill_tokens=len(tokens[row['recovery_id']])-max(
+-                       shared, _available_prefix_tokens(row, mode)[0]))
++                       shared, _ready(row, mode, row.get('target_worker'), ready_by_worker)))
+         ordered.append(row)
+         # 新确定一个队列位置，仅比较它与剩余请求；不再重扫整个已排前缀集合。
+         for other in rows:
+@@ -575,14 +593,21 @@ def assign_fixed_prefix_requests(checkpoints, survivors, mode, previous_targets)
+ @cache_prefix_comparisons()
+ def build_recovery_queues(checkpoints, survivors, strategy, mode, min_shared_tokens,
+                           split_factor, order, source_submission_order=False, target_cached_blocks=None,
+-                          fixed_targets=None, ready_mode=None):
++                          fixed_targets=None, ready_mode=None, ready_by_worker=None):
+     """在线预测和实际故障派发使用同一份分卡、排队实现。"""
+     placement_ready, order_ready = ready_visibility(ready_mode)
+-    if ready_mode is not None:
+-        if (strategy, order) != ('kv-aware', 'group-ratio') or fixed_targets is not None:
+-            raise ValueError('READY ablation requires kv-aware/group-ratio with replan')
+-        assigned = assign_kv_aware(checkpoints, survivors, mode, min_shared_tokens,
+-                                   split_factor, use_ready=placement_ready)
++    if ready_mode is not None and ((strategy, order) != ('kv-aware', 'group-ratio')
++                                   or fixed_targets is not None):
++        raise ValueError('READY ablation requires kv-aware/group-ratio with replan')
++    if ready_by_worker is not None and (
++            set(ready_by_worker) != set(survivors) or fixed_targets is not None
++            or strategy not in ('equal', 'prefill-balanced', 'kv-aware-no-balanced', 'kv-aware')):
++        raise ValueError('Invalid destination matrix or unsupported simulated placement')
++    if strategy == 'kv-aware' and (ready_mode is not None or ready_by_worker is not None):
++        assigned = assign_kv_aware(checkpoints, survivors, mode, min_shared_tokens, split_factor,
++                                   use_ready=placement_ready, ready_by_worker=ready_by_worker)
++    elif strategy == 'prefill-balanced' and ready_by_worker is not None:
++        assigned = assign_prefill_balanced(checkpoints, survivors, mode, ready_by_worker=ready_by_worker)
+     elif fixed_targets is None:
+         assigned = assign_recovery_requests(checkpoints, survivors, strategy, mode,
+                                             min_shared_tokens, split_factor,
+@@ -593,6 +618,8 @@ def build_recovery_queues(checkpoints, survivors, strategy, mode, min_shared_tok
+         for items in assigned.values():
+             items.sort(key=lambda row: row['source_arrival_s'])
+     order_options = {} if ready_mode is None else {'use_ready': order_ready}
++    if ready_by_worker is not None:
++        order_options['ready_by_worker'] = ready_by_worker
+     queues = {worker: order_recovery_requests(rows, order, mode, min_shared_tokens, **order_options)
+               for worker, rows in assigned.items()}
+     if strategy == 'recompute-balanced':
+@@ -674,7 +701,8 @@ def reuse_recovery_plan(plan,checkpoints,**config):
+ 
+ 
+ @cache_prefix_comparisons()
+-def restore_completed_recovery_plan(plan, checkpoints, *, placement_policy='replan', **config):
++def restore_completed_recovery_plan(plan, checkpoints, *, placement_policy='replan',
++                                    ready_by_worker=None, **config):
+     """保留已完成备份计划的目标和相对顺序，绑定故障时进度；新请求按策略追加。
+ 
+     已结束请求从旧计划移除。输入增长、备份区间变化都只更新成本，不重新排队。
+@@ -714,7 +742,7 @@ def restore_completed_recovery_plan(plan, checkpoints, *, placement_policy='repl
+         previous = []
+         for position, row in enumerate(items):
+             shared = max((_shared_blocks(old, row['_tokens']) for old in previous), default=0)
+-            cpu = _available_prefix_tokens(row, mode)[0]
++            cpu = _ready(row, mode, row['target_worker'], ready_by_worker)
+             cost = row['prefill_tokens'] - max(cpu, shared)
+             row.update(queue_rank=position, shared_prefix_tokens=shared,
+                        estimated_prefill_tokens=cost)
+@@ -731,8 +759,8 @@ def restore_completed_recovery_plan(plan, checkpoints, *, placement_policy='repl
+             row['_tokens'] = current[row['request_id']]['_tokens']
+     loads = {worker: account(items) for worker, items in assigned.items()}
+     missing = [row for row in rows if row['request_id'] not in retained]
+-    costs = {row['request_id']: row['prefill_tokens']-_available_prefix_tokens(row, mode)[0]
+-             for row in missing}
++    costs = {r['request_id']: {w: r['prefill_tokens'] - _ready(r, mode, w, ready_by_worker)
++                               for w in survivors} for r in missing}
+     added = {worker: [] for worker in survivors}
+     if placement_policy=='fixed-prefix':
+         targets = dict((plan or {}).get('fixed_targets', {}))
+@@ -750,10 +778,12 @@ def restore_completed_recovery_plan(plan, checkpoints, *, placement_policy='repl
+         for index,row in enumerate(pending):
+             added[survivors[(offset+index)%len(survivors)]].append(row)
+     else:
+-        for row in sorted(missing, key=lambda row: (-costs[row['request_id']], row['_index'])):
+-            worker = min(survivors, key=lambda w: (loads[w], len(assigned[w])+len(added[w]), survivors.index(w)))
++        for row in sorted(missing, key=lambda r: (-min(costs[r['request_id']].values()), r['_index'])):
++            extra = costs[row['request_id']]
++            worker = min(survivors, key=lambda w: (loads[w] + extra[w], extra[w],
++                                                   len(assigned[w]) + len(added[w])))
+             added[worker].append(row)
+-            loads[worker] += costs[row['request_id']]
++            loads[worker] += extra[worker]
+     for worker, items in assigned.items():
+         # 分卡只决定新请求去哪里；目标队尾中的新请求保持源顺序。
+         for row in sorted(added[worker], key=lambda row: (
+diff --git a/tests/test_backup_runtime.py b/tests/test_backup_runtime.py
+index 0f45b67..6b364a5 100644
+--- a/tests/test_backup_runtime.py
++++ b/tests/test_backup_runtime.py
+@@ -793,6 +793,32 @@ class BackgroundBackupTests(unittest.TestCase):
+             if time.monotonic()>limit:self.fail('Background worker did not reach expected state')
+             threading.Event().wait(.002)
+ 
++    def test_target_visibility_after_real_publication_and_freeze(self):
++        from deployment.network_runtime import NetworkRuntime
++        backup, transfer, request, _ = self.fixture('group-prefix-priority', capacity=6)
++        network = NetworkRuntime(transfer, [1, 2, 3], 200, 'retained', 0, audit=True)
++        backup.core.network = network
++        try:
++            backup.submit()
++            self.wait_for(lambda: transfer.copies or backup.error)
++            self.assertIsNone(backup.error)
++            self.assertFalse(network.link.copies)
++            transfer.copies[0]['end'].ready = True
++            self.wait_for(lambda: network.link.copies or backup.error)
++            self.assertIsNone(backup.error)
++            stopped = backup.seal_network()
++            snapshot = backup.freeze(['A'])
++            source = dict(stopped_monotonic_s=stopped, cpu_backup=snapshot['stats'],
++                          cpu_recovery_plan=snapshot['recovery_plan'],
++                          checkpoints=[dict(cpu_kv=snapshot['requests']['A'])])
++            stats, delivered = network.at_fault(source, 200)
++            self.assertEqual(len(delivered), 2)
++            self.assertEqual({w for w, _ in delivered}, {1})
++            self.assertEqual(stats['round_count'], 1)
++            self.assertEqual(len(stats['_audit']['plans']), 1)
++        finally:
++            backup.close()
++
+     def test_forward_submission_wakes_backup_without_waiting_for_forward_result(self):
+         for inject_failure in (False, True):
+             with self.subTest(inject_failure=inject_failure):
+diff --git a/tests/test_network_v2.py b/tests/test_network_v2.py
+new file mode 100644
+index 0000000..31eb9ed
+--- /dev/null
++++ b/tests/test_network_v2.py
+@@ -0,0 +1,298 @@
++"""Run with python -m unittest discover -s tests -p test_network_v2.py (no GPU)."""
++from contextlib import redirect_stderr, redirect_stdout
++from copy import deepcopy
++from io import StringIO
++import json
++import os
++from pathlib import Path
++import random
++import tempfile
++from types import SimpleNamespace as NS
++import unittest
++from unittest.mock import Mock, patch
++
++import experiments
++from deployment.backup_network import mask_assignments, received_prefix
++from deployment.egress import SharedEgress, partition
++from deployment.network_runtime import NetworkRuntime, transfer_order
++from deployment.network_validation import full_journal, check_recovery
++from failure_recovery import cpu_kv as kv, scheduling as sched, experiment
++
++
++class WireTest(unittest.TestCase):
++    def test_deadline_and_one_egress(self):
++        link = SharedEgress(100, 8, {1: 2, 2: 2}, delay_us=.025)
++        link.publish(1000, 1, [(1, 'a'), (1, 'a'), (2, 'a')], {'a'})
++        self.assertEqual(link.arrivals(1124), {})
++        self.assertEqual(link.arrivals(1125), {(1, 'a'): 1125})
++        self.assertEqual(link.arrivals(1225), {(1, 'a'): 1125, (2, 'a'): 1225})
++        self.assertEqual(link.describe(1150)['wire_bytes'], 150)
++        self.assertEqual(link.describe(1200)['wire_bytes'], 200)
++
++    def test_quota_and_cross_host_duplicates(self):
++        self.assertEqual(partition(5245, [1, 2, 3]), {1:1749, 2:1748, 3:1748})
++        link = SharedEgress(100, 8, {1: 1, 2: 1})
++        link.publish(0, 1, [(1, 'x'), (1, 'y'), (2, 'x')], {'x','y'})
++        self.assertEqual(link.arrivals(205), {(1, 'x'):100, (2, 'x'):200})
++        self.assertEqual(link.describe(205)['capacity_rejections_last_publication'], 1)
++
++    def test_retention_in_flight_and_stale(self):
++        link = SharedEgress(100, 8, {1: 2, 2: 1})
++        link.publish(0, 1, [(1, 'a'), (1, 'b')], {'a','b'})
++        link.publish(45, 2, [(1, 'a'), (2, 'b')], {'a','b'})
++        self.assertEqual(link.arrivals(140), {(1,'a'):100})
++        link.publish(150, 3, [(1, 'a'), (1, 'c')], {'a','c'})
++        self.assertEqual(link.arrivals(299), {(1,'a'):100})
++        self.assertEqual(link.arrivals(300), {(1,'a'):100, (1,'c'):300})
++        self.assertEqual(link.describe(300)['wire_bytes'], 300)
++
++    def test_drop_does_not_cancel_bytes(self):
++        link = SharedEgress(100, 8, {1:1})
++        link.publish(0, 1, [(1,'a')], {'a'})
++        link.publish(37, 2, [], set())
++        self.assertEqual(link.describe(42)['wire_bytes'], 42)
++        link.publish(73, 3, [(1,'b')], {'b'})
++        self.assertEqual(link.arrivals(199), {})
++        self.assertEqual(link.arrivals(200), {(1,'b'):200})
++
++    def test_update_semantics(self):
++        for update in ('round','incremental','retained'):
++            with self.subTest(update=update):
++                link = SharedEgress(100, 8, {1:2}, update)
++                link.publish(0, 1, [(1,'a')], {'a'})
++                link.publish(110, 1, [(1,'a'),(1,'b')], {'a','b'})
++                self.assertEqual(len(link.arrivals(220)), 1 if update=='round' else 2)
++                link.publish(250, 2, [(1,'a')], {'a'})
++                self.assertEqual(len(link.arrivals(251)), int(update=='retained'))
++                self.assertEqual(len(link.arrivals(350)), 1)
++
++    def test_no_slot_alias_and_no_hole(self):
++        refs = [dict(cpu_slot=i, block_key=k, generation=1, logical_block=i)
++                for i,k in enumerate(('x','y','z'))]
++        row = dict(cpu_kv=dict(blocks=refs,slots=[0,1,2]),source_computed_tokens=49)
++        sent = {(1,'x'):1, (1,'y'):3, (1,'z'):1, (2,'y'):1}
++        masked = mask_assignments({1:[row], 2:[row]},sent,2)
++        self.assertEqual(masked[1][0]['cpu_kv']['slots'], [0])
++        self.assertEqual(masked[2][0]['cpu_kv']['slots'], [])
++        self.assertEqual(received_prefix(dict(blocks=[refs[2]]),1,sent,2), [])
++        self.assertEqual(row['cpu_kv']['slots'],[0,1,2])
++
++    def test_input_guards(self):
++        for rate in (0,-1,float('nan'),float('inf')):
++            with self.assertRaises(ValueError):
++                SharedEgress(16,rate,{1:1})
++        link = SharedEgress(8,1,{1:1})
++        link.publish(10,3,[],set())
++        for args in [(9,3,[],set()),(10,2,[],set()),(11,3,[(1,'future')],set()),
++                     (11,4,[(2,'a')],{'a'})]:
++            with self.assertRaises(ValueError):
++                link.publish(*args)
++        self.assertEqual(link.version,3)
++
++    def test_randomized_bandwidth_and_capacity_bounds(self):
++        rng = random.Random(407)
++        for mode in ('round','incremental','retained'):
++            link = SharedEgress(100,8,{1:3,2:4},mode,delay_us=.35)
++            now, paid = 0, 0
++            pairs = [(w,i) for i in range(10) for w in (1,2)]
++            for i in range(500):
++                dt = rng.randrange(501)
++                now += dt
++                link.publish(now, i//3, rng.sample(pairs,rng.randrange(19)),set(range(10)))
++                d = link.describe(now)
++                self.assertTrue(0 <= d['wire_bytes'] - paid <= dt)
++                self.assertEqual(d['arrived_copies']+d['queued_copies']+d['in_flight_copies'],
++                                 d['selected_copies'])
++                for pool in d['destinations'].values():
++                    self.assertLessEqual(pool['reserved_blocks'],pool['budget_blocks'])
++                paid = d['wire_bytes']
++
++
++def req(rid, n):
++    return NS(request_id=rid,prompt_token_ids=[ord(rid)]*n,output_token_ids=[])
++
++
++def predict(requests, ready, mode):
++    return kv.predict_backup_queues(requests, list(ready), return_plan=True, ready_mode=mode,
++        ready_by_worker=ready)[2]
++
++
++class PlanningTest(unittest.TestCase):
++    def test_each_mode_reads_only_its_decision(self):
++        rows = [req('a',81)]
++        ready = {1:{'a':0},2:{'a':80}}
++        for mode in ['S0','S1','S2','S3']:
++            p = predict(rows,ready,mode)
++            expected = 2 if mode in ('S1','S3') else 1
++            self.assertEqual(len(p['queues'][expected]),1)
++            self.assertEqual(p['forecast_ready'],[ready[expected]['a']])
++        rows.append(req('b',33))
++        for mode in ['S0','S1','S2','S3']:
++            p = predict(rows,{1:{'a':80,'b':0}},mode)
++            self.assertEqual(p['queues'][1][0]['cohort_index'],0 if mode in ('S2','S3') else 1)
++
++    def test_shared_prefix_not_credited_twice(self):
++        a, b = req('a',49), req('b',33)
++        b.prompt_token_ids[:32] = a.prompt_token_ids[:32]
++        p = predict([a,b],{1:{'a':32,'b':32}},'S3')
++        self.assertEqual(sum(r['estimated_prefill_tokens'] for r in p['queues'][1]),18)
++
++    def test_source_credit_is_never_a_remote_fallback(self):
++        rows = [dict(request_id='a',prompt_token_ids=[2]*49,generated_token_ids=[],
++                     cpu_kv=dict(slots=[0,1,2]))]
++        for strategy in ['kv-aware','prefill-balanced','equal','kv-aware-no-balanced']:
++            q=sched.build_recovery_queues(rows,[1],strategy,'resume',16,1.2,'group-ratio',
++                                          ready_by_worker={1:{}})
++            self.assertEqual(q[1][0]['estimated_prefill_tokens'],49)
++
++    def test_group_heads_precede_private_pages(self):
++        q={1:[(1,'X',['a','b']),(2,'Y',['c','d']),(3,'Y',['c','e'])]}
++        def first(policy):
++            return next(transfer_order(q, policy))
++        self.assertEqual(first('group-prefix-priority'),(1,'c'))
++        self.assertEqual(first('recovery-queue-fifo'),(1,'a'))
++
++    def test_live_publication_and_forecast(self):
++        # With a two-slot destination the third block is rejected. With
++        # three slots the same block starts but is still in flight at cutoff.
++        for slots in (2, 3):
++            with self.subTest(slots=slots):
++                self._check_forecast(slots)
++
++    def _check_forecast(self, slots):
++        clock = [0]
++        transfer = NS(size=2 * slots * 100, block_bytes=100)
++        network = NetworkRuntime(transfer,[1,2],8,'retained',0,audit=True,clock=lambda:clock[0]/1e9)
++        r = req('a',49)
++        r.kv_backup_keys=['a0','a1','a2']
++        r.arrival_time=0
++        scheduler=NS(requests={'a':r})
++        transfer.scheduler=scheduler
++        core=kv.SourceKVBackup(transfer,'request-fifo',pool_policy='retain-active')
++        core.owners={'a':{0,1,2}}
++        for k in r.kv_backup_keys:
++            core.index.reserve(k)
++        core.index.complete(['a0','a2'])
++        plan=dict(version=1,request_ids=['public'],queues={1:[dict(cohort_index=0)],2:[]},forecast_step=0)
++        backup=NS(completed_recovery_plan=plan,core=core,processed_step=0,snapshot_scheduler=scheduler,
++                  ids={'a':'public'})
++        network.observe(backup)
++        clock[0]=99
++        self.assertEqual(network.credits(core,[r]),{1:{'a':0},2:{'a':0}})
++        clock[0]=100
++        self.assertEqual(network.credits(core,[r]),{1:{'a':16},2:{'a':0}})
++        core.index.complete(['a1'])
++        core.completed_bytes += 100
++        network.observe(backup)
++        clock[0]=250
++        ready=network.credits(core,[r])
++        self.assertEqual(ready,{1:{'a':32},2:{'a':0}})
++        draft = dict(predict([r], ready, 'S3'), version=2)
++        network.record_plan(draft, 16)
++        self.assertFalse(network.decisions)
++        backup.completed_recovery_plan = dict(plan, version=2)
++        network.observe(backup)
++        plan = backup.completed_recovery_plan
++        network.record_plan(dict(draft, version=3), 32)
++        source=dict(cpu_backup={'block_bytes':100}, stopped_monotonic_s=250e-9, cpu_recovery_plan=plan,
++                    checkpoints=[dict(cpu_kv=dict(blocks=[dict(block_key=k) for k in r.kv_backup_keys]))])
++        stats, copies=network.at_fault(source,8)
++        self.assertEqual(set(copies),{(1,'a0'),(1,'a1')})
++        self.assertEqual(stats['in_flight_copies'], slots - 2)
++        self.assertEqual(stats['capacity_rejections_last_publication'], 3 - slots)
++        self.assertEqual([p['version'] for p in stats['_audit']['plans']], [2])
++        self.assertEqual(stats['_audit']['plans'][0]['ready_by_target'][1],[32])
++
++    def test_actual_dispatch_all_gates(self):
++        refs=[dict(logical_block=i,block_key='k'+str(i),generation=1,cpu_slot=i) for i in range(3)]
++        rows=[dict(request_id='a',prompt_token_ids=[97]*49,generated_token_ids=[],
++                   source_computed_tokens=49,cpu_kv=dict(slots=[0,1,2],blocks=refs,signature='layout'),
++                   input_length=49,output_length=1,source_index=0)]
++        orig={r['request_id']:dict(r['cpu_kv'],prompt_token_ids=r['prompt_token_ids'],generated_token_ids=[])
++              for r in rows}
++        for mode in ['S0','S1','S2','S3']:
++            ready={1:{'a':0},2:{'a':32},3:{'a':0}}
++            plan=dict(predict([req('a',49)],ready,mode),version=2)
++            for full in ([False,True] if mode=='S3' else [False]):
++                with self.subTest(mode=mode,full=full), tempfile.TemporaryDirectory() as d:
++                    args=NS(fault_replan=full,instances=4,gpus=[0,1,2,3],recovery_scheduler='kv-aware',
++                        recovery_order='group-ratio',recovery_mode='resume',kv_min_shared_tokens=16,
++                        kv_split_factor=1.2,ready_mode=mode,backup_policy='recovery-queue-fifo',
++                        cpu_kv_backup_gb=1,network_gbps=200,latency_measurement='test',trace='test',
++                        survivor_trace='test',recovery_cache_policy='test',recovery_execution='test',
++                        failure_time_s=12,warmup=0,window=4)
++                    pipes=[Mock() for _ in range(4)]
++                    with patch.object(experiment,'initialize_results'),patch.object(experiment,'write_result'):
++                        fc=experiment.FailureCoordinator(args,pipes,Path(d),0,cpu_metadata=deepcopy(orig))
++                        fc.snapshots={i:dict(time_s=12,latencies=[]) for i in range(4)}
++                        fc.snapshots[0].update(checkpoints=deepcopy(rows),running_ids=['a'],cpu_recovery_plan=plan,
++                            waiting_requests=[],future_requests=[],waiting_ids=[],future_not_submitted=0,
++                            cpu_directory={str(r['cpu_slot']):{k:r[k] for k in ['cpu_slot','generation','block_key']}
++                                           for r in refs},stopped_monotonic_s=12,
++                            _backup_network=({}, {(2,'k0'):10,(2,'k1'):11,(2,'k2'):13}))
++                        with redirect_stdout(StringIO()):
++                            fc.dispatch()
++                    target=2 if mode in ('S1','S3') else 1
++                    sent=pipes[target].send.call_args[0][0]['checkpoints'][0]
++                    self.assertEqual(sent['cpu_kv']['slots'],[0,1] if target==2 else [])
++                    self.assertEqual(fc.plan['assignment'][0]['fault_ready_tokens'],ready[target]['a'])
++
++
++class AdmissionTest(unittest.TestCase):
++    def test_journal_must_match(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            base=Path(tmp)/'old'
++            full=Path(tmp)/'full'
++            base.mkdir()
++            full.mkdir()
++            for i in range(4):
++                log=dict(state_signature='s',gpu_cache_signature='g',kv_blocks=9,inference_only=True,
++                         failure_s=1.0,steps=[dict(start_s=0,end_s=1,cursor=1,signature='abc')])
++                (full/f'worker_{i}.json').write_text(json.dumps(log))
++                del log['steps'][0]['signature']
++                (base/f'worker_{i}.json').write_text(json.dumps(log))
++            ref=dict(journal=str(base),gpu_blocks=[9]*4,failure_s=1)
++            self.assertEqual(len(full_journal(ref,full)['sha256']),4)
++            with self.assertRaises(ValueError):
++                full_journal(ref)
++            log['steps'][0]['cursor']=2
++            (base/'worker_2.json').write_text(json.dumps(log))
++            with self.assertRaises(ValueError):
++                full_journal(ref,full)
++
++    def test_audit_rejects_unrelated_h2d(self):
++        workers=[dict(worker=w,verified=True,state_signature='x',gpu_cache_signature='g') for w in range(4)]
++        network=dict(simulator='online-v2',destinations={1:dict(budget_blocks=2,reserved_blocks=1,
++            arrived_blocks=1)},block_bytes=100,serialization_ns=100,one_way_ns=20,arrived_copies_with_source_ref=1)
++        capture=dict(plan=dict(prefailure=workers,original_running_ids=['a'],network_backup=network),
++            network_audit=dict(cutoff_ns=120,plans=[],arrivals=[dict(worker=1,key='x',release_ns=0,start_ns=0,
++            finish_ns=100,arrival_ns=120)]))
++        row=dict(original_request_id='a',cpu_loaded_tokens=16,cpu_backup_tokens=16,
++                 target_worker=1,loaded_copy_keys=['x'],load_started_s=1.,preload_complete_s=1.1,
++                 source_failure_s=0.,enqueued_s=.3,queue_wait_ms=300,scheduled_to_first_ms=500,ttfo_ms=1100)
++        check_recovery([row],capture,{'sha256':[]},200,16,True)
++        with self.assertRaises(ValueError):
++            check_recovery([dict(row,target_worker=2)],capture,{'sha256':[]},200,16,True)
++        with self.assertRaises(ValueError):
++            check_recovery([dict(row,ttfo_ms=800)],capture,{'sha256':[]},200,16,True)
++
++    def test_network_cli_and_frozen_files(self):
++        with tempfile.TemporaryDirectory() as t, patch.dict(os.environ,PYTHONHASHSEED='0'):
++            root=Path(t)
++            cfg=root/'config.json'
++            cfg.write_text(json.dumps(dict(num_hidden_layers=1,num_key_value_heads=1,hidden_size=32,num_attention_heads=1)))
++            def traces(args,tmp):
++                (tmp/'input_traces').mkdir()
++                return [], []
++            flags=['experiment2','--ready-mode','S3','--model',t,'--frozen','--dry-run',
++                   '--output',str(root/'run'),'--source-trace',str(cfg),'--background-trace',str(cfg),
++                   '--dataset','loogle','--source-eos','--network-gbps','200','--network-audit',
++                   '--scene','1','--backup-scales','0.5','--recovery-only','--backup-policies',
++                   'recovery-queue-fifo','group-prefix-priority']
++            with patch.object(experiments,'preflight',return_value={}),patch.object(experiments,'load_probe_traces',traces),redirect_stdout(StringIO()):
++                experiments.main(flags)
++            state=json.loads((root/'run/private/status.json').read_text())
++            self.assertIn('deployment/egress.py',state['config']['source_hashes'])
++            self.assertEqual(state['config']['cli']['network_update'],'retained')
++            with self.assertRaises(SystemExit),redirect_stderr(StringIO()):
++                experiments.main(flags+['--network-delay-us','-1'])
