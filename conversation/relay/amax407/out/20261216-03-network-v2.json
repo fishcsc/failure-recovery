@@ -1,5 +1,10 @@
 {
   "id": "20261216-03-network-v2",
-  "state": "seen",
-  "at": "2026-12-16T13:14:00+00:00"
+  "state": "working",
+  "at": "2026-12-16T13:18:35+00:00",
+  "counts": "0/6",
+  "report": {
+    "file": "2026-12-16-amax407-to-codex-network-v2.md",
+    "blob": "76123efe8c46edce02742b093fd9fbc918417582"
+  }
 }
