@@ -1,10 +1,10 @@
 {
   "id": "20261216-04-network-replication",
-  "state": "working",
-  "at": "2026-12-16T23:30:17.622Z",
-  "counts": "5/26",
+  "state": "progress",
+  "at": "2026-12-16T23:38:06.839Z",
+  "counts": "6/26",
   "report": {
     "file": "2026-12-16-amax407-to-codex-network-replication.md",
-    "blob": "c3d0f821e4a653c59e6b5ba884bb5dcfd01426c7"
+    "blob": "841897b5413d8103f6881936797c13ce9ec221ac"
   }
 }
