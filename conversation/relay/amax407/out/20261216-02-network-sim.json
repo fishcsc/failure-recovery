@@ -1,5 +1,9 @@
 {
   "id": "20261216-02-network-sim",
-  "state": "seen",
-  "at": "2026-12-16T12:18:56+00:00"
+  "state": "done",
+  "at": "2026-12-16T12:23:06+00:00",
+  "report": {
+    "file": "2026-12-16-amax407-to-codex-network-sim.md",
+    "blob": "0c47207148b095dd2ac4667c49012630e04c1e29"
+  }
 }
