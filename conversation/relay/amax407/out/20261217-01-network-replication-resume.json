@@ -1,5 +1,10 @@
 {
   "id": "20261217-01-network-replication-resume",
-  "state": "seen",
-  "at": "2026-12-16T23:28:29.369Z"
+  "state": "working",
+  "at": "2026-12-16T23:30:17.622Z",
+  "counts": "0/1",
+  "report": {
+    "file": "2026-12-17-amax407-to-codex-network-replication-resume.md",
+    "blob": "d9467d4c4b52eef1f0cc1a63dad13e8b7625317d"
+  }
 }
