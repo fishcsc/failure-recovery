@@ -1,5 +1,9 @@
 {
   "id": "20261217-12-network-source-admission",
-  "state": "seen",
-  "at": "2026-12-17T09:53:16.337Z"
+  "state": "working",
+  "at": "2026-12-17T09:54:36.731Z",
+  "report": {
+    "file": "2026-12-17-amax407-to-codex-network-source-admission.md",
+    "blob": "f181b04caf76d53f32b50c3af621772585c92863"
+  }
 }
