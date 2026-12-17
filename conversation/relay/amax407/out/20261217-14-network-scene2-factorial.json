@@ -1,10 +1,10 @@
 {
   "id": "20261217-14-network-scene2-factorial",
-  "state": "progress",
-  "at": "2026-12-17T11:53:28.335Z",
-  "counts": "7/8",
+  "state": "done",
+  "at": "2026-12-17T12:01:11.270Z",
+  "counts": "8/8",
   "report": {
     "file": "2026-12-17-amax407-to-codex-network-scene2-factorial.md",
-    "blob": "550dd51790dedcc8dc30468c9d83ae0a4f0e589e"
+    "blob": "fa0393fad09718c30fa702516ede15246c0569b6"
   }
 }
