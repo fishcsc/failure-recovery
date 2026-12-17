@@ -1,5 +1,9 @@
 {
   "id": "20261217-09-network-attribution",
   "state": "seen",
-  "at": "2026-12-17T07:51:09.666Z"
+  "at": "2026-12-17T07:51:27.988Z",
+  "report": {
+    "file": "2026-12-17-amax407-to-codex-network-attribution.md",
+    "blob": "c3c91e1a2db27e7388f86eb94bd0183ef37b745e"
+  }
 }
