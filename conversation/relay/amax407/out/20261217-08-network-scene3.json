@@ -1,10 +1,10 @@
 {
   "id": "20261217-08-network-scene3",
-  "state": "progress",
-  "at": "2026-12-17T08:13:02.168Z",
-  "counts": "7/8",
+  "state": "done",
+  "counts": "8/8",
+  "at": "2026-12-17T08:20:44.794Z",
   "report": {
     "file": "2026-12-17-amax407-to-codex-network-scene3.md",
-    "blob": "0aed1c471ebf4c64c216aeb1e5b824c4405e94eb"
+    "blob": "bff8ca5c791eaceb6dab2273a346b40df233a1af"
   }
 }
