@@ -1,5 +1,9 @@
 {
   "id": "20261217-14-network-scene2-factorial",
-  "state": "seen",
-  "at": "2026-12-17T10:55:49.058Z"
+  "state": "working",
+  "at": "2026-12-17T10:58:53.775Z",
+  "report": {
+    "file": "2026-12-17-amax407-to-codex-network-scene2-factorial.md",
+    "blob": "9129ea323a2562b7179d1dbdec7a49d9c21ad389"
+  }
 }
