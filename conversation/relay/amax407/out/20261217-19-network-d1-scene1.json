@@ -1,5 +1,9 @@
 {
   "id": "20261217-19-network-d1-scene1",
-  "state": "seen",
-  "at": "2026-12-17T14:16:57.381Z"
+  "state": "working",
+  "at": "2026-12-17T14:18:13.625Z",
+  "report": {
+    "file": "2026-12-17-amax407-to-codex-network-d1-scene1.md",
+    "blob": "bf15ef15d4fc5e8f6d5f5cde894ced6bfa01f518"
+  }
 }
