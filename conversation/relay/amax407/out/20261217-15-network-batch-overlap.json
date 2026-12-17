@@ -1,5 +1,9 @@
 {
   "id": "20261217-15-network-batch-overlap",
-  "state": "seen",
-  "at": "2026-12-17T12:02:50.070Z"
+  "state": "working",
+  "at": "2026-12-17T12:03:35.608Z",
+  "report": {
+    "file": "2026-12-17-amax407-to-codex-network-batch-overlap.md",
+    "blob": "a32b2d2d2fef1a4815c9f583e38b8714a1558ea0"
+  }
 }
