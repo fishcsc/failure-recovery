@@ -1,10 +1,10 @@
 {
   "id": "20261216-05-network-holdout",
-  "state": "working",
-  "at": "2026-12-17T02:44:42.997Z",
+  "state": "progress",
+  "at": "2026-12-17T02:52:44.057Z",
   "counts": "0/10",
   "report": {
     "file": "2026-12-16-amax407-to-codex-network-holdout.md",
-    "blob": "a573f1bee39062e7967c8de6578f609f74f725d0"
+    "blob": "af1788139ba3e4672362193e7d0a3179f5596dcf"
   }
 }
