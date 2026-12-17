@@ -1,9 +1,9 @@
 {
   "id": "20261217-11-network-source-quota",
-  "state": "seen",
-  "at": "2026-12-17T09:29:46.051Z",
+  "state": "working",
+  "at": "2026-12-17T09:31:08.110Z",
   "report": {
     "file": "2026-12-17-amax407-to-codex-network-source-quota.md",
-    "blob": "4b923ffa07a27f2e52d3b1cbe740285ae3ed4a69"
+    "blob": "b6ea364c60f66495421b1fff13399493e860dac0"
   }
 }
