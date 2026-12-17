@@ -1,5 +1,9 @@
 {
   "id": "20261217-05-network-bhc-resume",
-  "state": "seen",
-  "at": "2026-12-17T04:52:22.056Z"
+  "state": "done",
+  "at": "2026-12-17T04:53:55.479Z",
+  "report": {
+    "file": "2026-12-17-amax407-to-codex-network-bhc.md",
+    "blob": "d7183eeb33c3034dd39586334f80ca6bb3a9d1f8"
+  }
 }
