@@ -1,5 +1,9 @@
 {
   "id": "20261217-13-network-queue-mapping",
-  "state": "seen",
-  "at": "2026-12-17T10:48:32.855Z"
+  "state": "working",
+  "at": "2026-12-17T10:49:10.056Z",
+  "report": {
+    "file": "2026-12-17-amax407-to-codex-network-queue-mapping.md",
+    "blob": "fae78861a4e10e3c77a31390e85a43f59def5311"
+  }
 }
