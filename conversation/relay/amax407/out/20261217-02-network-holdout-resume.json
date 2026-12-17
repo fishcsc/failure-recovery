@@ -1,5 +1,9 @@
 {
   "id": "20261217-02-network-holdout-resume",
-  "state": "seen",
-  "at": "2026-12-17T02:43:06.872Z"
+  "state": "done",
+  "at": "2026-12-17T02:44:42.997Z",
+  "report": {
+    "file": "2026-12-16-amax407-to-codex-network-holdout.md",
+    "blob": "a573f1bee39062e7967c8de6578f609f74f725d0"
+  }
 }
